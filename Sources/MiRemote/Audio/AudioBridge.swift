@@ -107,7 +107,6 @@ private enum CoreAudioDevices {
 // 故标注 @unchecked Sendable —— 由锁而非编译器保证并发安全。
 final class AudioPlaybackRingBuffer: @unchecked Sendable {
     private var storage: [Float]
-    private let capacity: Int
     private var readIndex = 0
     private var writeIndex = 0
     private var fillCount = 0
@@ -117,7 +116,6 @@ final class AudioPlaybackRingBuffer: @unchecked Sendable {
     private let lock = NSLock()
 
     init(capacity: Int) {
-        self.capacity = capacity
         self.storage = [Float](repeating: 0, count: capacity)
     }
 
@@ -127,6 +125,7 @@ final class AudioPlaybackRingBuffer: @unchecked Sendable {
         lock.lock()
         defer { lock.unlock() }
         hadAudio = true
+        let capacity = storage.count
         for s in samples {
             storage[writeIndex] = s
             writeIndex = (writeIndex + 1) % capacity
@@ -147,6 +146,7 @@ final class AudioPlaybackRingBuffer: @unchecked Sendable {
         let shouldEnqueue = lock.withLock {
             guard rendering else { return false }
             let available = min(count, fillCount)
+            let capacity = storage.count
             for index in 0..<available {
                 destination[index] = storage[readIndex]
                 readIndex = (readIndex + 1) % capacity
@@ -183,13 +183,16 @@ final class AudioPlaybackRingBuffer: @unchecked Sendable {
         lock.withLock { fillCount > 0 }
     }
 
-    func clear() {
+    func clear(capacity: Int? = nil) {
         lock.withLock {
             rendering = false
             readIndex = 0
             writeIndex = 0
             fillCount = 0
             hadAudio = false
+            if let capacity, capacity != storage.count {
+                storage = [Float](repeating: 0, count: capacity)
+            }
         }
     }
 }
@@ -206,14 +209,16 @@ protocol AudioPlaybackOutput {
 ///
 /// 会话及队列操作都在 stateQueue 上执行，音频回调只访问加锁的 ring。
 final class AudioBridge: PCMSink, @unchecked Sendable {
-    private static let drainTimeout = DispatchTimeInterval.seconds(5)
+    private static let defaultSampleRate = 16_000.0
+    private static let drainTimeoutSeconds = 5
+    private static let drainTimeout = DispatchTimeInterval.seconds(drainTimeoutSeconds)
     private let stateQueue: DispatchQueue
     private let scheduleDrainCheck: (@escaping @Sendable () -> Void) -> Void
     private let now: () -> DispatchTime
     private let makeOutput: (Double, AudioPlaybackRingBuffer) throws -> AudioPlaybackOutput
-    private let ring = AudioPlaybackRingBuffer(capacity: 16000 * 4)
+    private let ring = AudioPlaybackRingBuffer(capacity: ringCapacity(sampleRate: defaultSampleRate))
     private var output: AudioPlaybackOutput?
-    private var sourceSampleRate: Double = 16000
+    private var sourceSampleRate = defaultSampleRate
     private var sessionActive = false
     private var stopRequested = false
     private var drainGeneration = 0
@@ -244,10 +249,10 @@ final class AudioBridge: PCMSink, @unchecked Sendable {
         stateQueue.async { [self] in
             guard !sessionActive else { return }
             sessionActive = true
-            let effectiveRate = sampleRate > 0 ? sampleRate : 16000
+            let effectiveRate = sampleRate.isFinite && sampleRate > 0 ? sampleRate : Self.defaultSampleRate
             if sourceSampleRate != effectiveRate {
                 if !stopRequested { disposeOutput() }
-                ring.clear()
+                ring.clear(capacity: Self.ringCapacity(sampleRate: effectiveRate))
                 sourceSampleRate = effectiveRate
             }
             // 同采样率重开时保留尾音。若 Core Audio 已开始停机，新帧先留在 ring。
@@ -270,6 +275,12 @@ final class AudioBridge: PCMSink, @unchecked Sendable {
             sessionActive = false
             if !stopRequested { drainSamples() }
         }
+    }
+
+    private static func ringCapacity(sampleRate: Double) -> Int {
+        // 停机时旧队列不再读取。预留完整的等待窗口，再留一秒容纳轮询抖动和批量到帧。
+        // 超过容量时沿用 ring 的覆盖策略，保留最新的样本。
+        Int((sampleRate * Double(drainTimeoutSeconds + 1)).rounded(.up))
     }
 
     private func startOutput() {

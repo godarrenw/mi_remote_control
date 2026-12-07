@@ -145,6 +145,38 @@ struct AudioBridgeTests {
         #expect(output.disposals == 1)
     }
 
+    @Test func pendingDrainDoesNotStopTheOutputReusedByAnActiveSession() throws {
+        let driver = Driver()
+        let bridge = driver.makeBridge()
+        bridge.streamStarted(sampleRate: 16000)
+        bridge.write([16384])
+        bridge.streamStopped()
+        driver.flushEvents()
+
+        let output = try #require(driver.outputs.first)
+        #expect(output.submit() == [0.5, 0, 0, 0])
+        try #require(driver.pendingChecks.count == 1)
+
+        bridge.streamStarted(sampleRate: 16000)
+        driver.advance()
+        #expect(driver.outputs.count == 1)
+        #expect(output.stopRequests == 0)
+        #expect(output.disposals == 0)
+        #expect(driver.pendingChecks.isEmpty)
+
+        bridge.write([-8192])
+        bridge.streamStopped()
+        driver.flushEvents()
+        #expect(output.submit() == [-0.25, 0, 0, 0])
+        driver.advance()
+        #expect(output.stopRequests == 1)
+        #expect(output.disposals == 0)
+        output.running = false
+        driver.advance()
+        #expect(output.disposals == 1)
+        #expect(driver.pendingChecks.isEmpty)
+    }
+
     @Test func zeroFrameReopenDuringCoreAudioStopDoesNotDisposeOrRestartQueueEarly() throws {
         let driver = Driver()
         let bridge = driver.makeBridge()
@@ -197,6 +229,54 @@ struct AudioBridgeTests {
         second.running = false
         driver.advance()
         #expect(second.disposals == 1)
+    }
+
+    @Test(arguments: [16_000, 48_000])
+    func preservesReopenedSessionThroughTheStopTimeout(sampleRate: Int) throws {
+        let driver = Driver()
+        let bridge = driver.makeBridge()
+        bridge.streamStarted(sampleRate: Double(sampleRate))
+        bridge.write([16384])
+        driver.flushEvents()
+        let first = try #require(driver.outputs.first)
+        #expect(first.submit() == [0.5, 0, 0, 0])
+
+        bridge.streamStopped()
+        bridge.streamStarted(sampleRate: Double(sampleRate))
+        let framesPerBatch = sampleRate / 50  // 20 ms
+        let batchCount = 5 * 50
+        var opening = [Int16](repeating: 4096, count: framesPerBatch)
+        opening[0] = 16384
+        bridge.write(opening)
+        let middle = [Int16](repeating: 4096, count: framesPerBatch)
+        for _ in 1..<(batchCount - 1) {
+            driver.advance()
+            bridge.write(middle)
+        }
+        driver.advance()
+        var closing = middle
+        closing[framesPerBatch - 1] = -8192
+        bridge.write(closing)
+        driver.flushEvents()
+        #expect(first.stopRequests == 1)
+        #expect(first.disposals == 0)
+
+        driver.advance()
+        #expect(first.disposals == 1)
+        #expect(driver.outputs.count == 2)
+        let second = try #require(driver.outputs.last)
+        let played = try #require(second.submit(count: sampleRate * 5))
+        #expect(played.first == 0.5)
+        #expect(played.dropFirst().dropLast().allSatisfy { $0 == 0.125 })
+        #expect(played.last == -0.25)
+
+        bridge.streamStopped()
+        driver.flushEvents()
+        #expect(second.stopRequests == 1)
+        second.running = false
+        driver.advance()
+        #expect(second.disposals == 1)
+        #expect(driver.pendingChecks.isEmpty)
     }
 
     @Test(arguments: [true, nil] as [Bool?])
