@@ -142,6 +142,8 @@ unaffected by upgrades). Building from source is the exception: recompiling loca
 fixed `MiRemote Dev` cert + fixed bundle id keeps permissions; ad-hoc signing loses them every
 time, which is why `package.sh` fails hard rather than falling back when the cert is missing.
 
+**Doubao only shows automatic detection?** Select Mac microphone in MiRemote Voice settings to keep the remote as your dictation trigger and use the Mac for audio. For remote audio, you can use an installed MiRemoteV 2ch device that Doubao lists. Select it as the virtual audio device in MiRemote Voice settings, quit and reopen MiRemote, then select the same input in Doubao.
+
 **Why does voice need BlackHole?** The remote mic's audio is first decoded to PCM, which needs a
 virtual audio device to feed the IME as a microphone. After installing
 [BlackHole 2ch](https://existential.audio/blackhole/) (free), set the microphone to BlackHole 2ch
