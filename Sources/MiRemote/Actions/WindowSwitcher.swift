@@ -109,15 +109,36 @@ enum WindowSwitcher {
         return out
     }
 
-    private enum AXAttrRead<Value> {
+    enum AXAttrRead<Value> {
         case value(Value)
         case absent
         case failed
     }
 
+    /// 仅将 `.noValue` 与 `.attributeUnsupported` 视为元素本就无该属性/无子项；
+    /// 其余 AXError（含 `.cannotComplete`、`.invalidUIElement`）均视为读取失败。
+    static func isAbsentAXAttributeError(_ error: AXError) -> Bool {
+        error == .noValue || error == .attributeUnsupported
+    }
+
     private static func axString(_ e: AXUIElement, _ attr: String) -> String? {
         var r: CFTypeRef?
         return AXUIElementCopyAttributeValue(e, attr as CFString, &r) == .success ? r as? String : nil
+    }
+
+    private static func readAXChildren(_ e: AXUIElement, timeout: Float? = nil) -> AXAttrRead<[AXUIElement]> {
+        if let timeout { AXUIElementSetMessagingTimeout(e, timeout) }
+        var ref: CFTypeRef?
+        let err = AXUIElementCopyAttributeValue(e, kAXChildrenAttribute as CFString, &ref)
+        switch err {
+        case .success:
+            if let kids = ref as? [AXUIElement] { return .value(kids) }
+            return .failed
+        case _ where isAbsentAXAttributeError(err):
+            return .absent
+        default:
+            return .failed
+        }
     }
 
     private static func readAXString(_ e: AXUIElement, _ attr: String, timeout: Float? = nil) -> AXAttrRead<String> {
@@ -128,7 +149,7 @@ enum WindowSwitcher {
         case .success:
             if let s = ref as? String { return .value(s) }
             return .failed
-        case .noValue, .attributeUnsupported:
+        case _ where isAbsentAXAttributeError(err):
             return .absent
         default:
             return .failed
@@ -142,71 +163,44 @@ enum WindowSwitcher {
         return Float(max(0.01, min(Double(maxAXElementTimeout), remaining)))
     }
 
-    /// 通用标签遍历（可单测）：仅当所有识别到的 AXTabButton 都成功读出标题且无遍历失败时返回 true。
+    /// 通用标签遍历（生产与单测共用）：仅当所有识别到的 AXTabButton 都成功读出标题且无遍历/属性读取失败时返回 true。
     @discardableResult
     static func collectTabButtons<Element>(
         _ element: Element,
         depth: Int = 0,
-        children: (Element) -> [Element]?,
-        role: (Element) -> String?,
-        subrole: (Element) -> String?,
-        title: (Element) -> String?,
+        shouldContinue: () -> Bool = { true },
+        children: (Element) -> AXAttrRead<[Element]>,
+        role: (Element) -> AXAttrRead<String>,
+        subrole: (Element) -> AXAttrRead<String>,
+        title: (Element) -> AXAttrRead<String>,
         into out: inout [(Element, String)]
     ) -> Bool {
-        guard let kids = children(element) else { return false }
-        if role(element) == "AXTabGroup" {
-            var complete = true
-            for k in kids where subrole(k) == "AXTabButton" {
-                guard let tabTitle = title(k) else {
-                    complete = false
-                    continue
-                }
-                out.append((k, tabTitle))
-            }
-            return complete
+        guard shouldContinue() else { return false }
+        let kids: [Element]
+        switch children(element) {
+        case .value(let list):
+            kids = list
+        case .absent:
+            return true
+        case .failed:
+            return false
         }
-        guard depth < 4 else { return true }   // 标签栏都在窗口顶层附近，不深挖整棵树
-        var complete = true
-        for k in kids {
-            if !collectTabButtons(k, depth: depth + 1, children: children, role: role, subrole: subrole, title: title, into: &out) {
-                complete = false
-            }
-        }
-        return complete
-    }
 
-    @discardableResult
-    private static func collectTabButtons(
-        _ e: AXUIElement,
-        depth: Int,
-        elementTimeout: Float = maxAXElementTimeout,
-        deadline: TimeInterval?,
-        now: () -> TimeInterval = { ProcessInfo.processInfo.systemUptime },
-        into out: inout [(AXUIElement, String)]
-    ) -> Bool {
-        guard let timeout = axTimeout(for: deadline, fallback: elementTimeout, now: now) else { return false }
-        AXUIElementSetMessagingTimeout(e, timeout)
-        var kidsRef: CFTypeRef?
-        let kidsErr = AXUIElementCopyAttributeValue(e, kAXChildrenAttribute as CFString, &kidsRef)
-        if kidsErr == .cannotComplete { return false }
-        guard kidsErr == .success else { return true }
-        guard let kids = kidsRef as? [AXUIElement] else { return false }
-
-        switch readAXString(e, kAXRoleAttribute, timeout: timeout) {
+        switch role(element) {
         case .failed:
             return false
         case .value("AXTabGroup"):
             var complete = true
             for k in kids {
-                guard let childTimeout = axTimeout(for: deadline, fallback: elementTimeout, now: now) else { return false }
-                switch readAXString(k, kAXSubroleAttribute, timeout: childTimeout) {
+                guard shouldContinue() else { return false }
+                switch subrole(k) {
                 case .failed:
                     complete = false
                 case .absent:
                     continue
                 case .value("AXTabButton"):
-                    guard let titleTimeout = axTimeout(for: deadline, fallback: elementTimeout, now: now) else { return false }
-                    switch readAXString(k, kAXTitleAttribute, timeout: titleTimeout) {
+                    guard shouldContinue() else { return false }
+                    switch title(k) {
                     case .value(let tabTitle):
                         out.append((k, tabTitle))
                     case .absent, .failed:
@@ -225,12 +219,54 @@ enum WindowSwitcher {
         guard depth < 4 else { return true }   // 标签栏都在窗口顶层附近，不深挖整棵树
         var complete = true
         for k in kids {
-            if let deadline, deadline - now() <= 0 { return false }
-            if !collectTabButtons(k, depth: depth + 1, elementTimeout: elementTimeout, deadline: deadline, now: now, into: &out) {
+            guard shouldContinue() else { return false }
+            if !collectTabButtons(
+                k,
+                depth: depth + 1,
+                shouldContinue: shouldContinue,
+                children: children,
+                role: role,
+                subrole: subrole,
+                title: title,
+                into: &out
+            ) {
                 complete = false
             }
         }
         return complete
+    }
+
+    @discardableResult
+    private static func collectTabButtons(
+        _ e: AXUIElement,
+        depth: Int,
+        elementTimeout: Float = maxAXElementTimeout,
+        deadline: TimeInterval?,
+        now: () -> TimeInterval = { ProcessInfo.processInfo.systemUptime },
+        into out: inout [(AXUIElement, String)]
+    ) -> Bool {
+        collectTabButtons(
+            e,
+            depth: depth,
+            shouldContinue: { deadline == nil || deadline! - now() > 0 },
+            children: { elem in
+                guard let timeout = axTimeout(for: deadline, fallback: elementTimeout, now: now) else { return .failed }
+                return readAXChildren(elem, timeout: timeout)
+            },
+            role: { elem in
+                guard let timeout = axTimeout(for: deadline, fallback: elementTimeout, now: now) else { return .failed }
+                return readAXString(elem, kAXRoleAttribute, timeout: timeout)
+            },
+            subrole: { elem in
+                guard let timeout = axTimeout(for: deadline, fallback: elementTimeout, now: now) else { return .failed }
+                return readAXString(elem, kAXSubroleAttribute, timeout: timeout)
+            },
+            title: { elem in
+                guard let timeout = axTimeout(for: deadline, fallback: elementTimeout, now: now) else { return .failed }
+                return readAXString(elem, kAXTitleAttribute, timeout: timeout)
+            },
+            into: &out
+        )
     }
 
     struct TabbedAXWindow: Equatable, Sendable {
@@ -238,7 +274,7 @@ enum WindowSwitcher {
         let tabTitles: [String]
     }
 
-    /// 构造 AX 窗口快照纯逻辑：任一窗口的标签读取不完整或含标签窗缺失 CGWindowID 时返回 nil 保守保留全部条目。
+    /// 构造 AX 窗口快照纯逻辑：任一 AX 窗口缺失 CGWindowID 或标签读取不完整时返回 nil 保守保留全部条目。
     static func buildAXWindowSnapshot<Element>(
         windows: [Element],
         windowID: (Element) -> CGWindowID?,
@@ -248,12 +284,11 @@ enum WindowSwitcher {
         var tabbed: [TabbedAXWindow] = []
         var seenTabbed = Set<CGWindowID>()
         for w in windows {
-            let wid = windowID(w)
-            if let wid { ids.insert(wid) }
+            // 任一 AX 窗口拿不到 CGWindowID 都可能导致独立在屏/当前页窗口漏出 axWindowIDs，返回 nil 保守保留全部
+            guard let wid = windowID(w) else { return nil }
+            ids.insert(wid)
             guard let titles = collectTabTitles(w) else { return nil }
             if !titles.isEmpty {
-                // 含原生标签栏的窗口必须能确定对应 CGWindowID，否则无法安全扣除当前页配额
-                guard let wid else { return nil }
                 if seenTabbed.insert(wid).inserted {
                     tabbed.append(TabbedAXWindow(windowID: wid, tabTitles: titles))
                 }
@@ -262,7 +297,7 @@ enum WindowSwitcher {
         return (ids, tabbed)
     }
 
-    /// 一次读取 App 当前可见 AX 窗口 ID 及其中携带原生标签栏的窗口；任一标签标题读取失败、超时或含标签栏窗口拿不到 ID 时返回 nil 保守降级。
+    /// 一次读取 App 当前可见 AX 窗口 ID 及其中携带原生标签栏的窗口；任一标签标题读取失败、超时或 AX 窗口拿不到 ID 时返回 nil 保守降级。
     private static func axWindowSnapshot(
         pid: pid_t,
         maxDuration: TimeInterval = defaultGhostFilterBudget,
@@ -295,8 +330,8 @@ enum WindowSwitcher {
     /// 跨 Space 感知的幽灵标签过滤纯逻辑：
     ///   1) 仅在私有 ID/Space API 可用、App 未隐藏、存在可见 AX 窗口与原生标签栏且当前页标题校验一致时启用；
     ///   2) 只用含原生标签栏的 AX 窗口消耗标签配额（独立非标签窗不抢占配额）；
-    ///   3) 其他 Space（`otherSpace`）、在屏（`onScreenIDs`）、无标题或 Space 未知窗口一律保留；
-    ///   4) 同名候选在无法可靠区分活标签与幽灵时，只要该标题仍有剩余隐藏标签配额（`quota > 0`）即全部保留，仅过滤无对应标签标题配额的候选。
+    ///   3) 其他 Space（`otherSpace`）、无 Space 归属（`noSpace`，另一 Space 标签组内的隐藏标签亦无 Space 归属，无法仅凭此归属到已核验标签组）、在屏（`onScreenIDs`）、无标题或 Space 未知窗口一律保守保留；
+    ///   4) 同名候选在无法可靠区分活标签与幽灵时，只要该标题仍有剩余隐藏标签配额（`quota > 0`）即全部保留，仅过滤确属当前 Space（`currentSpaceOnly`）且无对应标签标题配额的候选。
     static func filterGroupWindows(
         _ group: [WindowInfo],
         axWindowIDs: Set<CGWindowID>,
@@ -329,12 +364,12 @@ enum WindowSwitcher {
             if axWindowIDs.contains(w.windowID) { return true }
             if onScreenIDs.contains(w.windowID) { return true }
             switch spacePlacements[w.windowID] {
-            case .otherSpace, nil:
-                // 其他 Space 正常窗口或无法确认归属时一律保留，绝不消耗当前 Space 标签配额
+            case .otherSpace, .noSpace, nil:
+                // 其他 Space 正常窗口、无 Space 归属（无法证明属于当前 Space 已核验标签组，可能是其他 Space 的隐藏标签）或归属未知时一律保留
                 return true
-            case .currentSpaceOnly, .noSpace:
+            case .currentSpaceOnly:
                 guard !w.title.isEmpty else { return true }
-                // 同名候选超出配额时无法可靠区分活标签与幽灵，保守全部保留；仅过滤无剩余隐藏标签配额（quota <= 0）的候选
+                // 同名候选超出配额时无法可靠区分活标签与幽灵，保守全部保留；仅过滤确属当前 Space 且无剩余隐藏标签配额（quota <= 0）的候选
                 return quota[w.title, default: 0] > 0
             }
         }
@@ -656,7 +691,7 @@ enum WindowSwitcher {
             for w in group where !onScreenIDs.contains(w.windowID) && !w.title.isEmpty {
                 if let placement = placementProvider(w.windowID) {
                     placements[w.windowID] = placement
-                    if placement == .currentSpaceOnly || placement == .noSpace {
+                    if placement == .currentSpaceOnly {
                         hasSuspectCandidate = true
                     }
                 }

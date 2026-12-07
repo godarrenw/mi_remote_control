@@ -252,12 +252,25 @@ struct WindowSwitcherTests {
     }
 
     @Test func collectTabButtonsReportsFailureAndSnapshotDegradesToNil() {
+        #expect(WindowSwitcher.isAbsentAXAttributeError(.noValue))
+        #expect(WindowSwitcher.isAbsentAXAttributeError(.attributeUnsupported))
+        #expect(!WindowSwitcher.isAbsentAXAttributeError(.cannotComplete))
+        #expect(!WindowSwitcher.isAbsentAXAttributeError(.invalidUIElement))
+        #expect(!WindowSwitcher.isAbsentAXAttributeError(.failure))
+        #expect(!WindowSwitcher.isAbsentAXAttributeError(.notImplemented))
+        #expect(!WindowSwitcher.isAbsentAXAttributeError(.apiDisabled))
+
         final class MockNode {
-            let role: String?
-            let subrole: String?
-            let title: String?
-            let children: [MockNode]
-            init(role: String? = nil, subrole: String? = nil, title: String? = nil, children: [MockNode] = []) {
+            let role: WindowSwitcher.AXAttrRead<String>
+            let subrole: WindowSwitcher.AXAttrRead<String>
+            let title: WindowSwitcher.AXAttrRead<String>
+            let children: WindowSwitcher.AXAttrRead<[MockNode]>
+            init(
+                role: WindowSwitcher.AXAttrRead<String> = .absent,
+                subrole: WindowSwitcher.AXAttrRead<String> = .absent,
+                title: WindowSwitcher.AXAttrRead<String> = .absent,
+                children: WindowSwitcher.AXAttrRead<[MockNode]> = .value([])
+            ) {
                 self.role = role
                 self.subrole = subrole
                 self.title = title
@@ -265,10 +278,23 @@ struct WindowSwitcherTests {
             }
         }
 
-        let failingTab = MockNode(subrole: "AXTabButton", title: nil)
-        let activeTab = MockNode(subrole: "AXTabButton", title: "B")
-        let incompleteGroup = MockNode(role: "AXTabGroup", children: [activeTab, failingTab])
-        let incompleteRoot = MockNode(role: "AXWindow", children: [incompleteGroup])
+        func collect(_ root: MockNode) -> [String]? {
+            var out: [(MockNode, String)] = []
+            guard WindowSwitcher.collectTabButtons(
+                root,
+                children: \.children,
+                role: \.role,
+                subrole: \.subrole,
+                title: \.title,
+                into: &out
+            ) else { return nil }
+            return out.map(\.1)
+        }
+
+        let failingTab = MockNode(subrole: .value("AXTabButton"), title: .absent)
+        let activeTab = MockNode(subrole: .value("AXTabButton"), title: .value("B"))
+        let incompleteGroup = MockNode(role: .value("AXTabGroup"), children: .value([activeTab, failingTab]))
+        let incompleteRoot = MockNode(role: .value("AXWindow"), children: .value([incompleteGroup]))
 
         var partialOut: [(MockNode, String)] = []
         let okIncomplete = WindowSwitcher.collectTabButtons(
@@ -281,71 +307,69 @@ struct WindowSwitcherTests {
         )
         #expect(!okIncomplete)
         #expect(partialOut.map(\.1) == ["B"])
-
-        let failedSnapshot = WindowSwitcher.buildAXWindowSnapshot(
+        #expect(WindowSwitcher.buildAXWindowSnapshot(
             windows: [incompleteRoot],
             windowID: { _ in 10 },
-            collectTabTitles: { root in
-                var out: [(MockNode, String)] = []
-                guard WindowSwitcher.collectTabButtons(
-                    root,
-                    children: \.children,
-                    role: \.role,
-                    subrole: \.subrole,
-                    title: \.title,
-                    into: &out
-                ) else { return nil }
-                return out.map(\.1)
-            }
-        )
-        #expect(failedSnapshot == nil)
+            collectTabTitles: collect
+        ) == nil)
 
-        let completeGroup = MockNode(role: "AXTabGroup", children: [
-            MockNode(subrole: "AXTabButton", title: "B"),
-            MockNode(subrole: "AXTabButton", title: "C"),
-        ])
-        let completeRoot = MockNode(role: "AXWindow", children: [completeGroup])
+        // 若兄弟节点读取 AXChildren 失败（如 .invalidUIElement / .cannotComplete），即使存在另一组完整标签栏也必须整体降级为 nil
+        let validGroup = MockNode(role: .value("AXTabGroup"), children: .value([
+            MockNode(subrole: .value("AXTabButton"), title: .value("B")),
+            MockNode(subrole: .value("AXTabButton"), title: .value("C")),
+        ]))
+        let failedSibling = MockNode(role: .value("AXGroup"), children: .failed)
+        let mixedFailureRoot = MockNode(role: .value("AXWindow"), children: .value([validGroup, failedSibling]))
+        #expect(collect(mixedFailureRoot) == nil)
+        #expect(WindowSwitcher.buildAXWindowSnapshot(
+            windows: [mixedFailureRoot],
+            windowID: { _ in 10 },
+            collectTabTitles: collect
+        ) == nil)
+
+        // 仅当叶子节点返回 .absent（.noValue / .attributeUnsupported）时才视为无子项，不影响完整标签组
+        let absentSibling = MockNode(role: .value("AXStaticText"), children: .absent)
+        let completeRoot = MockNode(role: .value("AXWindow"), children: .value([validGroup, absentSibling]))
         let completeSnapshot = WindowSwitcher.buildAXWindowSnapshot(
             windows: [completeRoot],
             windowID: { _ in 10 },
-            collectTabTitles: { root in
-                var out: [(MockNode, String)] = []
-                guard WindowSwitcher.collectTabButtons(
-                    root,
-                    children: \.children,
-                    role: \.role,
-                    subrole: \.subrole,
-                    title: \.title,
-                    into: &out
-                ) else { return nil }
-                return out.map(\.1)
-            }
+            collectTabTitles: collect
         )
         #expect(completeSnapshot?.windowIDs == [10])
         #expect(completeSnapshot?.tabbedWindows == [
             WindowSwitcher.TabbedAXWindow(windowID: 10, tabTitles: ["B", "C"]),
         ])
+
+        // 独立非标签 AX 窗口拿不到 windowID 时同样返回 nil，防止该独立窗在过滤时漏出 axWindowIDs
+        let standaloneRoot = MockNode(role: .value("AXWindow"), children: .absent)
+        #expect(WindowSwitcher.buildAXWindowSnapshot(
+            windows: [completeRoot, standaloneRoot],
+            windowID: { node in node === completeRoot ? 10 : nil },
+            collectTabTitles: collect
+        ) == nil)
     }
 
     @Test func spaceAwareGhostFilterDropsSameSpaceClosedTabsWhileKeepingLiveTabsAndOtherSpaceWindows() {
         let tabbed = WindowSwitcher.TabbedAXWindow(windowID: 5271, tabTitles: ["A", "B", "C"])
-        // 同名候选（4063 与 2987 同名 "C"）超出剩余配额时保守全部保留；仅无剩余配额（"B"、"zombie"、"stale"）被过滤
+        // 同名候选（4063 与 2987 同名 "C"）超出剩余配额时保守全部保留；
+        // .noSpace 候选（584 与跨 Space 隐藏标签 999）无法证明属于当前 Space 标签组，一律保守保留；
+        // 仅确属当前 Space（.currentSpaceOnly）且无剩余配额（"B" 997 与 "stale" 998）被过滤。
         let wins = [
             Win(pid: 1, windowID: 5271, title: "B"),
             Win(pid: 1, windowID: 4063, title: "C"),
             Win(pid: 1, windowID: 2987, title: "C"),
             Win(pid: 1, windowID: 584, title: "A"),
             Win(pid: 1, windowID: 997, title: "B"),
-            Win(pid: 1, windowID: 999, title: "zombie"),
+            Win(pid: 1, windowID: 999, title: "OtherSpaceHiddenTab"),
             Win(pid: 1, windowID: 998, title: "stale"),
             Win(pid: 1, windowID: 7001, title: "OtherWork"),
             Win(pid: 1, windowID: 7002, title: "A"),
         ]
         let placements: [CGWindowID: WindowSpacePlacement] = [
-            4063: .noSpace,
-            2987: .noSpace,
+            4063: .currentSpaceOnly,
+            2987: .currentSpaceOnly,
             584: .noSpace,
-            997: .noSpace,
+            997: .currentSpaceOnly,
             999: .noSpace,
             998: .currentSpaceOnly,
             7001: .otherSpace,
@@ -360,7 +384,7 @@ struct WindowSwitcherTests {
             hasWindowIDAPI: true,
             hasSpaceAPI: true
         )
-        #expect(kept.map(\.windowID) == [5271, 4063, 2987, 584, 7001, 7002])
+        #expect(kept.map(\.windowID) == [5271, 4063, 2987, 584, 999, 7001, 7002])
 
         // 即使旧幽灵 2987 按 MRU 排在活标签 4063 之前，也绝不误删活标签 4063
         let reversedDuplicateOrder = [
@@ -385,25 +409,27 @@ struct WindowSwitcherTests {
         let tabbedB = WindowSwitcher.TabbedAXWindow(windowID: 20, tabTitles: ["Docs", "Logs"])
         let wins = [
             Win(pid: 1, windowID: 10, title: "Home"),
-            Win(pid: 1, windowID: 11, title: "Logs"),       // 隐藏标签 1
+            Win(pid: 1, windowID: 11, title: "Logs"),          // 当前 Space 隐藏标签 1
             Win(pid: 1, windowID: 20, title: "Docs"),
-            Win(pid: 1, windowID: 21, title: "Logs"),       // 隐藏标签 2（多标签窗累加配额）
-            Win(pid: 1, windowID: 30, title: "Logs"),       // 独立无标签栏 AX 窗：不得抢占标签配额
-            Win(pid: 1, windowID: 40, title: "OnScreen"),   // 不在 AX 但在屏窗口：保留
-            Win(pid: 1, windowID: 50, title: "UnknownSp"),  // Space 未知：保留
-            Win(pid: 1, windowID: 60, title: ""),           // 无标题隐藏窗：保留
-            Win(pid: 1, windowID: 70, title: "OtherSpace"), // 其他 Space：保留
-            Win(pid: 1, windowID: 80, title: "Ghost"),      // 同 Space 已关闭幽灵：过滤
+            Win(pid: 1, windowID: 21, title: "Logs"),          // 当前 Space 隐藏标签 2（多标签窗累加配额）
+            Win(pid: 1, windowID: 30, title: "Logs"),          // 独立无标签栏 AX 窗：不得抢占标签配额
+            Win(pid: 1, windowID: 40, title: "OnScreen"),      // 不在 AX 但在屏窗口：保留
+            Win(pid: 1, windowID: 50, title: "UnknownSp"),     // Space 未知：保留
+            Win(pid: 1, windowID: 60, title: ""),              // 无标题隐藏窗：保留
+            Win(pid: 1, windowID: 70, title: "OtherSpace"),    // 其他 Space：保留
+            Win(pid: 1, windowID: 80, title: "Ghost"),         // 当前 Space 无配额幽灵：过滤
+            Win(pid: 1, windowID: 81, title: "OtherSpaceTab"), // .noSpace 无法确认归属：保守保留
         ]
         let placements: [CGWindowID: WindowSpacePlacement] = [
-            11: .noSpace,
-            21: .noSpace,
-            60: .noSpace,
+            11: .currentSpaceOnly,
+            21: .currentSpaceOnly,
+            60: .currentSpaceOnly,
             70: .otherSpace,
-            80: .noSpace,
+            80: .currentSpaceOnly,
+            81: .noSpace,
         ]
 
-        // 多标签窗 + 独立同名 AX 窗不抢占配额 + 各类保守保留分支
+        // 多标签窗 + 独立同名 AX 窗不抢占配额 + .noSpace 与各类保守保留分支
         let filtered = WindowSwitcher.filterGroupWindows(
             wins,
             axWindowIDs: [10, 20, 30],
@@ -413,7 +439,7 @@ struct WindowSwitcherTests {
             hasWindowIDAPI: true,
             hasSpaceAPI: true
         )
-        #expect(filtered.map(\.windowID) == [10, 11, 20, 21, 30, 40, 50, 60, 70])
+        #expect(filtered.map(\.windowID) == [10, 11, 20, 21, 30, 40, 50, 60, 70, 81])
 
         // 无原生标签栏 App（tabbedWindows 为空）保留全部窗口
         #expect(WindowSwitcher.filterGroupWindows(
@@ -425,7 +451,7 @@ struct WindowSwitcherTests {
         let noScreenRecWins = [Win(pid: 1, windowID: 10, title: ""), Win(pid: 1, windowID: 80, title: "")]
         #expect(WindowSwitcher.filterGroupWindows(
             noScreenRecWins, axWindowIDs: [10], tabbedWindows: [tabbedA], onScreenIDs: [10],
-            spacePlacements: [80: .noSpace], hasWindowIDAPI: true, hasSpaceAPI: true
+            spacePlacements: [80: .currentSpaceOnly], hasWindowIDAPI: true, hasSpaceAPI: true
         ).map(\.windowID) == [10, 80])
 
         let terminalMismatchWins = [
@@ -435,7 +461,7 @@ struct WindowSwitcherTests {
         let terminalTabbed = WindowSwitcher.TabbedAXWindow(windowID: 10, tabTitles: ["~/Code", "~/Docs"])
         #expect(WindowSwitcher.filterGroupWindows(
             terminalMismatchWins, axWindowIDs: [10], tabbedWindows: [terminalTabbed], onScreenIDs: [10],
-            spacePlacements: [11: .noSpace], hasWindowIDAPI: true, hasSpaceAPI: true
+            spacePlacements: [11: .currentSpaceOnly], hasWindowIDAPI: true, hasSpaceAPI: true
         ).map(\.windowID) == [10, 11])
 
         // 隐藏 App / 缺 AX 窗口 / 缺私有 ID API / 缺 Space API 均保留全部窗口
@@ -469,14 +495,17 @@ struct WindowSwitcherTests {
             // pid 104: 全部离线有标题窗均在 otherSpace → 跳过 AX 查询
             Win(pid: 104, windowID: 1041, title: "Space1"),
             Win(pid: 104, windowID: 1042, title: "Space2"),
-            // pid 105: 存在 .noSpace 候选 → 查询 AX 并过滤幽灵 1052，之后耗尽预算
+            // pid 107: 全部离线有标题窗均为 .noSpace（可能是其他 Space 隐藏标签）→ 跳过 AX 查询并保留
+            Win(pid: 107, windowID: 1071, title: "OtherGroupMain"),
+            Win(pid: 107, windowID: 1072, title: "OtherSpaceHidden"),
+            // pid 105: 存在 .currentSpaceOnly 候选 → 查询 AX 并过滤幽灵 1052，之后耗尽预算
             Win(pid: 105, windowID: 1051, title: "Main"),
             Win(pid: 105, windowID: 1052, title: "Closed"),
             // pid 106: 预算耗尽后不得再发 AX，保守全部保留
             Win(pid: 106, windowID: 1061, title: "LateMain"),
             Win(pid: 106, windowID: 1062, title: "LateGhost"),
         ]
-        let onScreen: Set<CGWindowID> = [1001, 1002, 1021, 1031, 1041, 1051, 1061]
+        let onScreen: Set<CGWindowID> = [1001, 1002, 1021, 1031, 1041, 1071, 1051, 1061]
         let hiddenPIDs: Set<pid_t> = [103]
 
         #expect(WindowSwitcher.hasGhostFilterCandidates(wins, onScreenIDs: onScreen, hiddenPIDs: hiddenPIDs))
@@ -500,7 +529,11 @@ struct WindowSwitcherTests {
             hasSpaceAPI: true,
             placementProvider: { wid in
                 spaceQueriedIDs.append(wid)
-                return wid == 1042 ? .otherSpace : .noSpace
+                switch wid {
+                case 1042: return .otherSpace
+                case 1072: return .noSpace
+                default: return .currentSpaceOnly
+                }
             },
             axSnapshotProvider: { pid, remaining in
                 axQueriedPIDs.append(pid)
@@ -513,10 +546,10 @@ struct WindowSwitcherTests {
             }
         )
 
-        #expect(spaceQueriedIDs == [1042, 1052])
+        #expect(spaceQueriedIDs == [1042, 1072, 1052])
         #expect(axQueriedPIDs == [105])
         #expect(!kept.contains(where: { $0.windowID == 1052 }))
-        #expect(kept.map(\.windowID) == [1001, 1002, 1011, 1021, 1022, 1031, 1032, 1041, 1042, 1051, 1061, 1062])
+        #expect(kept.map(\.windowID) == [1001, 1002, 1011, 1021, 1022, 1031, 1032, 1041, 1042, 1071, 1072, 1051, 1061, 1062])
 
         let entries = [
             WindowSwitcher.PickerEntry(window: Win(pid: 105, windowID: 1051, title: "Main"), appName: "App", bundleID: nil),

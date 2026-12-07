@@ -453,17 +453,19 @@ enum SelfTest {
                 W(pid: 1, windowID: 4063, title: "C"),
                 W(pid: 1, windowID: 2987, title: "C"),
                 W(pid: 1, windowID: 584, title: "A"),
+                W(pid: 1, windowID: 6001, title: "OtherSpaceHiddenTab"),
                 W(pid: 1, windowID: 997, title: "B"),
                 W(pid: 1, windowID: 999, title: "zombie"),
                 W(pid: 1, windowID: 7001, title: "A"),
                 W(pid: 1, windowID: 8001, title: "A"),
             ]
             let placements: [CGWindowID: WindowSpacePlacement] = [
-                4063: .noSpace,
-                2987: .noSpace,
+                4063: .currentSpaceOnly,
+                2987: .currentSpaceOnly,
                 584: .noSpace,
-                997: .noSpace,
-                999: .noSpace,
+                6001: .noSpace,
+                997: .currentSpaceOnly,
+                999: .currentSpaceOnly,
                 7001: .otherSpace,
             ]
             let kept = WindowSwitcher.filterGroupWindows(
@@ -475,8 +477,8 @@ enum SelfTest {
                 hasWindowIDAPI: true,
                 hasSpaceAPI: true
             ).map(\.windowID)
-            expect(kept == [5271, 4063, 2987, 584, 7001, 8001],
-                   "同 Space 无配额幽灵过滤且保守保留同名候选/跨 Space/独立窗")
+            expect(kept == [5271, 4063, 2987, 584, 6001, 7001, 8001],
+                   "同 Space 无配额幽灵过滤且保守保留 noSpace/同名候选/跨 Space/独立窗")
             expect(WindowSwitcher.filterGroupWindows(
                 wins, axWindowIDs: [5271], tabbedWindows: [], onScreenIDs: [5271],
                 spacePlacements: placements, hasWindowIDAPI: true, hasSpaceAPI: true
@@ -490,7 +492,7 @@ enum SelfTest {
                 axWindowIDs: [5271],
                 tabbedWindows: [Tabbed(windowID: 5271, tabTitles: ["~/Code", "~/Docs"])],
                 onScreenIDs: [5271],
-                spacePlacements: [584: .noSpace],
+                spacePlacements: [584: .currentSpaceOnly],
                 hasWindowIDAPI: true,
                 hasSpaceAPI: true
             ).map(\.windowID) == [5271, 584], "标题格式与标签不一致时不误删隐藏标签")
