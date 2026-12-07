@@ -392,7 +392,68 @@ enum SelfTest {
             expect(WindowSwitcher.pickGlobalTarget(wins)?.windowID == 33, "全局切换有标题优先")
             expect(WindowSwitcher.pickGlobalTarget([wins[0], wins[1]])?.windowID == 22, "全局切换无标题兜底")
             expect(WindowSwitcher.pickGlobalTarget([wins[0]]) == nil, "单窗口不切换")
+            // MRU 排序：栈内按栈序，栈外保持 z 序接尾
+            let ordered = WindowSwitcher.orderByMRU(wins, mru: [33, 99, 11]).map(\.windowID)
+            expect(ordered == [33, 11, 22], "WindowSwitcher MRU 排序")
+            expect(WindowSwitcher.orderByMRU(wins, mru: []).map(\.windowID) == [11, 22, 33], "无 MRU 保持 z 序")
         }
+        do {
+            // 切换世代防过期回调 + owner 隔离的 MRU 提供器生命周期
+            let g1 = WindowSwitcher.beginActivationGeneration()
+            expect(WindowSwitcher.isCurrentActivationGeneration(g1), "新切窗世代立即生效")
+            let g2 = WindowSwitcher.beginActivationGeneration()
+            expect(g2 != g1 && !WindowSwitcher.isCurrentActivationGeneration(g1) && WindowSwitcher.isCurrentActivationGeneration(g2),
+                   "后续切窗使旧世代失效")
+
+            let ownerA = UUID()
+            let ownerB = UUID()
+            WindowSwitcher.setMRUProvider(owner: ownerA) { [101] }
+            expect(WindowSwitcher.currentMRU() == [101], "注册 ownerA MRU provider 生效")
+            WindowSwitcher.setMRUProvider(owner: ownerB) { [202] }
+            WindowSwitcher.clearMRUProvider(owner: ownerA)
+            expect(WindowSwitcher.currentMRU() == [202], "旧 ownerA 注销不清除新 ownerB 的 MRU provider")
+            WindowSwitcher.clearMRUProvider(owner: ownerB)
+            expect(WindowSwitcher.currentMRU().isEmpty, "当前 ownerB 注销后清空 MRU provider")
+        }
+        do {
+            // 激活规划：同名隐藏标签页优先按标签按钮切换，不被不同 ID 的同名可见窗截胡
+            typealias W = WindowSwitcher.WindowInfo
+            typealias C = WindowSwitcher.AXWindowCandidate
+            let targetTab = W(pid: 1, windowID: 200, title: "zsh")
+            let plan = WindowSwitcher.planActivation(
+                target: targetTab,
+                axWindows: [C(index: 0, windowID: 100, title: "zsh")],
+                tabButtonTitles: ["zsh", "zsh"]
+            )
+            expect(plan == .pressTabs(indices: [0, 1], fallbackAXIndex: nil), "同名隐藏标签不被同名可见窗口截胡")
+            expect(WindowSwitcher.planActivation(target: targetTab,
+                                                 axWindows: [C(index: 0, windowID: 100, title: "zsh")],
+                                                 tabButtonTitles: []) == .skyLight,
+                   "不同 ID 同名窗口无标签时走 SkyLight 兜底")
+            expect(WindowSwitcher.planActivation(target: targetTab,
+                                                 axWindows: [C(index: 0, windowID: nil, title: "zsh")],
+                                                 tabButtonTitles: []) == .raiseAXWindow(index: 0),
+                   "私有 AX 符号缺失时退回标题匹配")
+        }
+        expect(PrivateAXWindow.loadSymbol(open: { _ in nil }) == nil, "PrivateAXWindow 库缺失时安全降级")
+        expect(SkyLightFocus.loadSymbols(open: { _ in nil }) == nil
+               && !SkyLightFocus.focus(pid: 1, windowID: 1, symbols: nil),
+               "SkyLightFocus 符号缺失时静默降级")
+        expect(WindowMRU.selfCheck(), "WindowMRU 压栈/清理自测")
+        do {
+            // 分组：MRU 序 [G1, Chrome, G2, G3, Feishu] → 同 App 紧挨：[G1, G2, G3, Chrome, Feishu]；
+            // 默认选中仍是 MRU 第二个（Chrome，下标 3），一按 OK 回切
+            typealias W = WindowSwitcher.WindowInfo
+            let mru = [W(pid: 1, windowID: 11, title: "G1"), W(pid: 2, windowID: 21, title: "Chrome"),
+                       W(pid: 1, windowID: 12, title: "G2"), W(pid: 1, windowID: 13, title: "G3"),
+                       W(pid: 3, windowID: 31, title: "Feishu")]
+            let grouped = WindowSwitcher.groupByApp(mru)
+            expect(grouped.map(\.windowID) == [11, 12, 13, 21, 31], "选择器同 App 窗口分组、App 按最近使用排")
+            expect(WindowSwitcher.defaultSelection(grouped: grouped, mruOrdered: mru) == 3, "默认选中=上一个用过的窗口")
+            expect(WindowSwitcher.defaultSelection(grouped: [mru[0]], mruOrdered: [mru[0]]) == 0, "单窗口默认 0")
+            expect(WindowSwitcher.defaultSelection(grouped: grouped, mruOrdered: [mru[0]]) == 1, "无 MRU 信息退回 1")
+        }
+        expect(WindowThumbnailCache.selfCheck(), "缩略图新鲜度/尺寸自测")
 
         // Presets-1. 所有预设的每个 KeyBinding 能被 JSONEncoder/Decoder 无损往返
         do {

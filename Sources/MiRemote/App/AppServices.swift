@@ -531,6 +531,8 @@ final class KeyMapperApp: MappingEngineDelegate {
     /// 主线程维护（NSWorkspace 通知在主线程投递）；App 轮盘 UI 直接读，
     /// `app_mru_back` 动作经主线程走 activateMRUBack()。
     private(set) var mruExternalApplications: [NSRunningApplication] = []
+    /// 窗口级 MRU（选择器排序 / 全局窗口切换用），主线程维护。
+    let windowMRU = WindowMRU()
     private static let mruCapacity = 5   // App 轮盘容量（五大 App 目标，DESIGN §3.1b）
 
     /// MRU 压栈纯逻辑（自测覆盖）：去重后插到栈顶，截断到 cap。
@@ -570,6 +572,8 @@ final class KeyMapperApp: MappingEngineDelegate {
 
     /// 前台切换 observer token：stop/deinit 时移除，防旧服务泄漏与回调叠加。
     private var activateObserver: NSObjectProtocol?
+    private let mruProviderOwner = UUID()
+    private var invalidated = false
 
     init(config: MappingConfig, verbose: Bool) {
         self.verbose = verbose
@@ -583,6 +587,12 @@ final class KeyMapperApp: MappingEngineDelegate {
             engine.setActiveProfile(front.bundleIdentifier)
             onActiveApplication?(front.bundleIdentifier)
         }
+        WindowSwitcher.setMRUProvider(owner: mruProviderOwner) { [weak self] in self?.windowMRU.snapshot() ?? [] }
+        if Thread.isMainThread {
+            windowMRU.start()
+        } else {
+            DispatchQueue.main.async { [windowMRU] in windowMRU.start() }
+        }
         // 前台 app 变化 → 自动切 profile。忽略本进程（设置窗口拿到前台不改 profile）。
         activateObserver = NSWorkspace.shared.notificationCenter.addObserver(
             forName: NSWorkspace.didActivateApplicationNotification, object: nil, queue: nil) { [weak self] note in
@@ -594,6 +604,7 @@ final class KeyMapperApp: MappingEngineDelegate {
             }
             self.lastExternalApplication = app
             self.pushMRU(app)
+            self.windowMRU.noteFocusedWindow(of: app)
             self.engine.setActiveProfile(app.bundleIdentifier)
             self.onActiveApplication?(app.bundleIdentifier)
         }
@@ -601,10 +612,19 @@ final class KeyMapperApp: MappingEngineDelegate {
 
     /// 服务停止时显式解除通知订阅（closure observer 强持有直至 remove）。
     func invalidate() {
+        guard !invalidated else { return }
+        invalidated = true
         if let activateObserver {
             NSWorkspace.shared.notificationCenter.removeObserver(activateObserver)
         }
         activateObserver = nil
+        if Thread.isMainThread {
+            windowMRU.stop()
+        } else {
+            let mru = windowMRU
+            DispatchQueue.main.async { mru.stop() }
+        }
+        WindowSwitcher.clearMRUProvider(owner: mruProviderOwner)
     }
 
     deinit { invalidate() }
