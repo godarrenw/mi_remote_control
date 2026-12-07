@@ -217,6 +217,8 @@ struct MappingConfig: Codable {
         /// 语音输出虚拟声卡名（前缀匹配；nil = "BlackHole 2ch"）。
         /// 同时用于语音会话期间的默认麦克风切换目标。
         var voiceOutputDevice: String? = nil
+        /// 选择内置声卡选项前使用的自定义设备，重启后仍可切回。
+        var voiceCustomOutputDevice: String? = nil
         /// 追加的终端类 App bundle id（focus_input 一级兜底白名单，与内置列表合并）。
         var terminalApps: [String]? = nil
     }

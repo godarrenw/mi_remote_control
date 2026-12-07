@@ -36,7 +36,6 @@ struct VoicePage: View {
     private static let defaultBridgeName = "BlackHole 2ch"
     private static let alternativeBridgeName = "MiRemoteV 2ch"
     @State private var availableBridgeNames: Set<String> = []
-    @State private var originalBridgeName: String?
 
     private var bridgeName: String {
         model.config.settings.voiceOutputDevice ?? Self.defaultBridgeName
@@ -47,8 +46,8 @@ struct VoicePage: View {
         if availableBridgeNames.contains(Self.alternativeBridgeName) {
             names.append(Self.alternativeBridgeName)
         }
-        if let originalBridgeName, !names.contains(originalBridgeName) {
-            names.append(originalBridgeName)
+        if let custom = model.config.settings.voiceCustomOutputDevice, !names.contains(custom) {
+            names.append(custom)
         }
         if !names.contains(bridgeName) { names.append(bridgeName) }
         return names
@@ -56,6 +55,9 @@ struct VoicePage: View {
 
     private var bridgeSelection: Binding<String> {
         Binding(get: { bridgeName }, set: { name in
+            if bridgeName != Self.defaultBridgeName && bridgeName != Self.alternativeBridgeName {
+                model.config.settings.voiceCustomOutputDevice = bridgeName
+            }
             model.config.settings.voiceOutputDevice = name
             model.saveConfig()
         })
@@ -190,7 +192,6 @@ struct VoicePage: View {
         }
         .sheet(isPresented: $showAddApp) { AddRunningAppSheet() }
         .onAppear {
-            if originalBridgeName == nil { originalBridgeName = bridgeName }
             refreshLinkCheck()
             checkTimer = Timer.scheduledTimer(withTimeInterval: 1.0, repeats: true) { _ in
                 Task { @MainActor in refreshLinkCheck() }

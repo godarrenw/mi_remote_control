@@ -1219,7 +1219,7 @@ enum SelfTest {
             let old = #"{"holdMs":350,"doubleMs":250}"#
             let s = try? JSONDecoder().decode(MappingConfig.Settings.self, from: Data(old.utf8))
             expect(s != nil && s?.remoteVendorID == nil && s?.remoteProductID == nil
-                   && s?.voiceOutputDevice == nil && s?.terminalApps == nil,
+                   && s?.voiceOutputDevice == nil && s?.voiceCustomOutputDevice == nil && s?.terminalApps == nil,
                    "旧 settings JSON 解码兼容（新字段全 nil）")
             let new = #"{"holdMs":350,"doubleMs":250,"remoteVendorID":4660,"remoteProductID":43981,"voiceOutputDevice":"Loopback Audio","terminalApps":["com.example.term"]}"#
             let s2 = try? JSONDecoder().decode(MappingConfig.Settings.self, from: Data(new.utf8))
@@ -1227,6 +1227,15 @@ enum SelfTest {
                    && s2?.voiceOutputDevice == "Loopback Audio"
                    && s2?.terminalApps == ["com.example.term"],
                    "新 settings 字段解码")
+
+            var selection = MappingConfig.Settings()
+            selection.voiceOutputDevice = "MiRemoteV 2ch"
+            selection.voiceCustomOutputDevice = "Loopback Audio"
+            let saved = try? JSONEncoder().encode(selection)
+            let restored = saved.flatMap { try? JSONDecoder().decode(MappingConfig.Settings.self, from: $0) }
+            expect(restored?.voiceOutputDevice == "MiRemoteV 2ch"
+                   && restored?.voiceCustomOutputDevice == "Loopback Audio",
+                   "保存当前声卡后保留可切回的自定义设备")
         }
 
         // CZ-2. 遥控器 VID/PID 注入贯通：hidutil matching 串与 VID/PID 同步生成，
