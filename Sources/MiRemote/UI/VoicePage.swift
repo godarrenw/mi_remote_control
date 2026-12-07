@@ -33,8 +33,32 @@ struct VoicePage: View {
         }
     }
 
-    private var blackHoleInstalled: Bool {
-        EnvironmentCheck.blackHole().state == .granted
+    private static let defaultBridgeName = "BlackHole 2ch"
+    private static let alternativeBridgeName = "MiRemoteV 2ch"
+    @State private var availableBridgeNames: Set<String> = []
+    @State private var originalBridgeName: String?
+
+    private var bridgeName: String {
+        model.config.settings.voiceOutputDevice ?? Self.defaultBridgeName
+    }
+
+    private var bridgeChoices: [String] {
+        var names = [Self.defaultBridgeName]
+        if availableBridgeNames.contains(Self.alternativeBridgeName) {
+            names.append(Self.alternativeBridgeName)
+        }
+        if let originalBridgeName, !names.contains(originalBridgeName) {
+            names.append(originalBridgeName)
+        }
+        if !names.contains(bridgeName) { names.append(bridgeName) }
+        return names
+    }
+
+    private var bridgeSelection: Binding<String> {
+        Binding(get: { bridgeName }, set: { name in
+            model.config.settings.voiceOutputDevice = name
+            model.saveConfig()
+        })
     }
 
     var body: some View {
@@ -43,8 +67,8 @@ struct VoicePage: View {
                 PageHeader(title: "语音",
                            subtitle: "选择音频来源，并为不同 App 自动发送各自的语音输入快捷键。")
 
-                if model.voiceMode == .remoteMic && !blackHoleInstalled {
-                    Label("BlackHole 未安装，遥控器麦克风模式不可用", systemImage: "exclamationmark.triangle.fill")
+                if model.voiceMode == .remoteMic && !availableBridgeNames.contains(bridgeName) {
+                    Label("未检测到 \(bridgeName) 的输入和输出，遥控器麦克风需要可用的虚拟声卡", systemImage: "exclamationmark.triangle.fill")
                         .font(.caption)
                         .foregroundStyle(.orange)
                 }
@@ -54,7 +78,7 @@ struct VoicePage: View {
                             subtitle: "按住语音键说话，音频经蓝牙传回并解码为 16kHz PCM")
                     RowDivider()
                     modeRow(.macMic, title: "Mac 内置麦克风",
-                            subtitle: "按键仅触发豆包语音输入，用 Mac 麦克风收音")
+                            subtitle: "遥控器触发听写。请在语音工具中选择 Mac 麦克风，或让工具跟随系统默认输入")
                     RowDivider()
                     modeRow(.off, title: "关闭",
                             subtitle: "语音键可另行映射为普通按键")
@@ -136,20 +160,8 @@ struct VoicePage: View {
 
                 linkSelfCheckGroup
 
-                doubaoGuideGroup
-
-                SettingsGroup(title: "BlackHole 虚拟声卡") {
-                    SettingsRow(icon: blackHoleInstalled ? "checkmark.circle.fill" : "xmark.circle.fill",
-                                iconColor: blackHoleInstalled ? .green : .red,
-                                title: blackHoleInstalled ? "已安装 · 运行正常" : "未安装",
-                                subtitle: "BlackHole 2ch · /Library/Audio/Plug-Ins/HAL/") {
-                        Button(blackHoleInstalled ? "重新安装" : "去下载") {
-                            if let url = EnvironmentCheck.blackHole().guideURL {
-                                NSWorkspace.shared.open(url)
-                            }
-                        }
-                        .controlSize(.small)
-                    }
+                if model.voiceMode == .remoteMic {
+                    doubaoGuideGroup
                 }
 
                 SettingsGroup(title: "实时电平表") {
@@ -178,6 +190,7 @@ struct VoicePage: View {
         }
         .sheet(isPresented: $showAddApp) { AddRunningAppSheet() }
         .onAppear {
+            if originalBridgeName == nil { originalBridgeName = bridgeName }
             refreshLinkCheck()
             checkTimer = Timer.scheduledTimer(withTimeInterval: 1.0, repeats: true) { _ in
                 Task { @MainActor in refreshLinkCheck() }
@@ -193,6 +206,11 @@ struct VoicePage: View {
     private func refreshLinkCheck() {
         imeIsDoubao = currentInputSourceID()?.hasPrefix("com.bytedance.inputmethod") == true
         remoteSeen = model.connected || EnvironmentCheck.remoteConnected().state == .granted
+        let outputs = AudioBridge.listOutputDevices()
+        let candidates = Set([Self.defaultBridgeName, Self.alternativeBridgeName, bridgeName])
+        availableBridgeNames = candidates.filter { name in
+            outputs.contains { $0.hasPrefix(name) } && DefaultInput.findInputDevice(named: name) != nil
+        }
     }
 
     // MARK: 链路自检（逐项亮灯，每项失败给一句修法）
@@ -201,10 +219,12 @@ struct VoicePage: View {
 
     private var linkSelfCheckGroup: some View {
         SettingsGroup(title: "链路自检") {
-            checkRow(light: blackHoleInstalled ? .ok : .bad,
-                     title: "BlackHole 已安装",
-                     fix: "没装：在下方「BlackHole 虚拟声卡」点“去下载”，装完回到首启向导第 2 步重启音频服务。")
-            RowDivider()
+            if model.voiceMode == .remoteMic {
+                checkRow(light: availableBridgeNames.contains(bridgeName) ? .ok : .bad,
+                         title: "检测虚拟声卡设备 \(bridgeName)",
+                         fix: "确认设备已在「音频 MIDI 设置」中显示输入和输出。")
+                RowDivider()
+            }
             checkRow(light: remoteSeen ? .ok : .bad,
                      title: "遥控器已连接",
                      fix: "没连上：检查电量并靠近 Mac；仍不行就长按 主页+返回 3 秒重新配对。")
@@ -245,56 +265,29 @@ struct VoicePage: View {
         .padding(.vertical, Spacing.rowV)
     }
 
-    // MARK: 豆包麦克风设置图文（N-16；文字版分步，图占位）
-
     private var doubaoGuideGroup: some View {
-        SettingsGroup(title: "豆包麦克风设置（遥控器麦克风模式必做一次）") {
+        SettingsGroup(title: "豆包输入法与虚拟声卡") {
+            SettingsRow(icon: "waveform", title: "虚拟声卡",
+                        subtitle: "更改后请退出并重新打开 MiRemote") {
+                Picker("虚拟声卡", selection: bridgeSelection) {
+                    ForEach(bridgeChoices, id: \.self) { name in
+                        Text(name).tag(name)
+                    }
+                }
+                .labelsHidden()
+            }
+            RowDivider()
             VStack(alignment: .leading, spacing: 8) {
-                Text("1. 打开「豆包」App → 点右下角头像进入设置。")
-                Text("2. 找到「语音 / 麦克风」设置项。")
-                Text("3. 把麦克风（音频输入设备）从默认改为 **BlackHole 2ch**。")
-                Text("4. 回到这里按住遥控器语音键说话——上方自检第 3 项变绿即成功。")
-                doubaoMicIllustration
-                Text("只需要设置一次；说话时 MiRemote 会临时把系统输入切到 BlackHole，松开语音键约 1 秒后自动还原。")
-                    .font(.footnote).foregroundStyle(.secondary)
+                Text("在豆包输入法的麦克风设置中选择 \(bridgeName)。")
+                Text("如果下拉列表只有「自动检测」，可切到上方的「Mac 内置麦克风」模式。要用遥控器收音，可安装兼容的 MiRemoteV 2ch，再在这里和豆包中选中它。")
+                if let url = EnvironmentCheck.blackHole().guideURL {
+                    Link("下载 BlackHole 2ch", destination: url)
+                }
             }
             .font(.caption)
+            .frame(maxWidth: .infinity, alignment: .leading)
             .padding(Spacing.cardPadding)
         }
-    }
-
-    /// 豆包麦克风设置示意（矢量绘制的迷你设置行，代替裸占位矩形）。
-    private var doubaoMicIllustration: some View {
-        VStack(alignment: .leading, spacing: 6) {
-            HStack(spacing: 8) {
-                Image(systemName: "gearshape.fill").foregroundStyle(.secondary)
-                Text("豆包 · 设置").font(.caption.weight(.semibold)).foregroundStyle(.secondary)
-                Spacer()
-            }
-            Divider()
-            HStack(spacing: 8) {
-                Image(systemName: "mic.fill").foregroundStyle(Color.accentColor)
-                Text("麦克风").font(.caption)
-                Spacer()
-                HStack(spacing: 4) {
-                    Text("BlackHole 2ch").font(.caption.weight(.medium))
-                    Image(systemName: "chevron.up.chevron.down").font(.system(size: 8))
-                }
-                .foregroundStyle(Color.accentColor)
-                .padding(.horizontal, 8).padding(.vertical, 3)
-                .background(Color.accentColor.opacity(0.12), in: RoundedRectangle(cornerRadius: Radius.small))
-            }
-            HStack(spacing: 8) {
-                Image(systemName: "speaker.wave.2.fill").foregroundStyle(.tertiary)
-                Text("扬声器").font(.caption).foregroundStyle(.tertiary)
-                Spacer()
-                Text("系统默认").font(.caption).foregroundStyle(.tertiary)
-            }
-        }
-        .padding(12)
-        .background(.quaternary.opacity(0.5), in: RoundedRectangle(cornerRadius: Radius.badge))
-        .overlay(RoundedRectangle(cornerRadius: Radius.badge)
-            .stroke(Color(nsColor: .separatorColor), lineWidth: 1))
     }
 
     private var triggerKeyBinding: Binding<String> {
