@@ -169,9 +169,8 @@ If someone hands you a `.dmg` or `.zip`:
    closes the window, not the app — choose Quit from the menu-bar icon, then relaunch).
 4. **Every new version asks you to re-authorize once** (~30s, settings preserved) — this is the
    normal security behavior for a non-notarized app; see the FAQ above.
-5. Remote won't connect: hold **Home + Back for 3s** until the indicator blinks to enter pairing,
-   then connect it in System Bluetooth; don't run Xiaomi's official "Remote Assistant" at the same
-   time (it grabs the device).
+5. Remote won't connect: hold **Home + Back for 3s**, then find and connect the remote in System Bluetooth.
+   The indicator may stay dark on some models. Quit Xiaomi's official "Remote Assistant" before pairing.
 
 Voice typing additionally needs BlackHole 2ch and the Doubao IME; see the FAQ above.
 
