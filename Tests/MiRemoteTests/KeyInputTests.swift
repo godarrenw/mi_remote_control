@@ -214,6 +214,74 @@ struct KeyInputTests {
         #expect(MappingEngine.directionRepeatSelfCheck())
     }
 
+    @Test func repairDuringPeriodicVerificationWaitsForFreshRead() {
+        let repairs = KeyInputService.RepairBatches()
+        var results: [Bool] = []
+
+        repairs.begin()
+        repairs.enqueue { results.append($0) }
+        repairs.finish(true)
+        #expect(results.isEmpty)
+        #expect(repairs.hasQueued)
+
+        repairs.begin()
+        repairs.finish(false)
+        #expect(results == [false])
+        #expect(!repairs.hasQueued)
+    }
+
+    @Test func completedRepairBatchLeavesLaterRequestsQueued() {
+        let repairs = KeyInputService.RepairBatches()
+        var results: [String] = []
+        repairs.enqueue { success in
+            results.append("first:\(success)")
+            repairs.enqueue { results.append("from callback:\($0)") }
+        }
+
+        repairs.begin()
+        repairs.enqueue { results.append("second:\($0)") }
+        repairs.finish(true)
+        #expect(results == ["first:true"])
+
+        repairs.begin()
+        repairs.finish(false)
+        #expect(results == ["first:true", "second:false", "from callback:false"])
+        #expect(!repairs.hasQueued)
+    }
+
+    @Test func failedVerificationCarriesBothBatchesIntoReinstall() {
+        let repairs = KeyInputService.RepairBatches()
+        var results: [String] = []
+        repairs.enqueue { results.append("first:\($0)") }
+
+        repairs.begin()
+        repairs.enqueue { results.append("second:\($0)") }
+        repairs.retry()
+        #expect(results.isEmpty)
+
+        repairs.begin()
+        repairs.enqueue { results.append("third:\($0)") }
+        repairs.finish(true)
+        #expect(results == ["first:true", "second:true"])
+
+        repairs.begin()
+        repairs.finish(false)
+        #expect(results == ["first:true", "second:true", "third:false"])
+    }
+
+    @Test func cancellingRepairsDrainsBothBatchesExactlyOnce() {
+        let repairs = KeyInputService.RepairBatches()
+        var results: [String] = []
+        repairs.enqueue { results.append("first:\($0)") }
+
+        repairs.begin()
+        repairs.enqueue { results.append("second:\($0)") }
+        repairs.cancel()
+        repairs.finish(true)
+        #expect(results == ["first:false", "second:false"])
+        #expect(!repairs.hasQueued)
+    }
+
     @Test func revocationInvalidatesGenerationUntilVerifiedReopen() throws {
         var haveAccessibility = true
         var haveInputMonitoring = true
