@@ -1306,37 +1306,47 @@ enum SelfTest {
                    "经历足够静音回调后判定尾音排空")
         }
 
-        // 语音 tap/double：一次物理按下只在 begin 发键，松开/退出不补发（否则八哥说单击会被立刻关掉）。
+        // 语音触发状态机：tap 只在按下发键、松开不补发；double 保持双击开始 / 单击结束。
         do {
             let coalesceNs = VoiceTriggerPlan.tapCoalesceMs * 1_000_000
-            expect(VoiceTriggerPlan.begin(mode: .hold, holdAlreadyDown: false, nsSinceLastClick: nil) == .keyDown,
+            expect(VoiceTriggerPlan.begin(mode: .hold, sessionActive: false, nsSinceLastClick: nil) == .keyDown,
                    "hold begin = keyDown")
-            expect(VoiceTriggerPlan.begin(mode: .hold, holdAlreadyDown: true, nsSinceLastClick: nil) == .none,
+            expect(VoiceTriggerPlan.begin(mode: .hold, sessionActive: true, nsSinceLastClick: nil) == .none,
                    "hold 抖动合并：已按下不再发 keyDown")
-            expect(VoiceTriggerPlan.end(mode: .hold, holdIsDown: true) == .keyUp,
+            expect(VoiceTriggerPlan.end(mode: .hold, sessionActive: true) == .keyUp,
                    "hold end = keyUp")
-            expect(VoiceTriggerPlan.end(mode: .hold, holdIsDown: false) == .none,
+            expect(VoiceTriggerPlan.end(mode: .hold, sessionActive: false) == .none,
                    "hold 未按下时 end 为空")
-            expect(VoiceTriggerPlan.begin(mode: .tap, holdAlreadyDown: false, nsSinceLastClick: nil) == .tap,
+            expect(VoiceTriggerPlan.begin(mode: .tap, sessionActive: false, nsSinceLastClick: nil) == .tap,
                    "tap begin = 一次单击")
-            expect(VoiceTriggerPlan.end(mode: .tap, holdIsDown: false) == .none,
+            expect(VoiceTriggerPlan.end(mode: .tap, sessionActive: false) == .none,
                    "tap end 不再发键")
-            expect(VoiceTriggerPlan.shutdown(mode: .tap, holdIsDown: false) == .none,
+            expect(VoiceTriggerPlan.shutdown(mode: .tap, holdIsDown: false, doubleSessionActive: false) == .none,
                    "tap shutdown 不补发单击")
-            expect(VoiceTriggerPlan.begin(mode: .double, holdAlreadyDown: false, nsSinceLastClick: nil) == .doubleTap,
+            expect(VoiceTriggerPlan.begin(mode: .double, sessionActive: false, nsSinceLastClick: nil) == .doubleTap,
                    "double begin = 一次双击")
-            expect(VoiceTriggerPlan.end(mode: .double, holdIsDown: false) == .none,
-                   "double end 不再发键")
-            expect(VoiceTriggerPlan.shutdown(mode: .double, holdIsDown: false) == .none,
-                   "double shutdown 不补发单击")
-            expect(VoiceTriggerPlan.begin(mode: .tap, holdAlreadyDown: false, nsSinceLastClick: coalesceNs - 1) == .none,
+            expect(VoiceTriggerPlan.end(mode: .double, sessionActive: true) == .tap,
+                   "double end = 结束单击")
+            expect(VoiceTriggerPlan.end(mode: .double, sessionActive: false) == .none,
+                   "double 未处于活跃会话时 end 不发键")
+            expect(VoiceTriggerPlan.shutdown(mode: .double, holdIsDown: false, doubleSessionActive: true) == .tap,
+                   "double shutdown 在活跃会话时补发结束单击")
+            expect(VoiceTriggerPlan.shutdown(mode: .double, holdIsDown: false, doubleSessionActive: false) == .none,
+                   "double shutdown 无活跃会话时不补发")
+            expect(VoiceTriggerPlan.begin(mode: .tap, sessionActive: false, nsSinceLastClick: coalesceNs - 1) == .none,
                    "tap 250ms 内第二次 begin 合并")
-            expect(VoiceTriggerPlan.begin(mode: .tap, holdAlreadyDown: false, nsSinceLastClick: coalesceNs) == .tap,
+            expect(VoiceTriggerPlan.begin(mode: .tap, sessionActive: false, nsSinceLastClick: coalesceNs) == .tap,
                    "tap 250ms 后允许下一次单击")
-            expect(VoiceTriggerPlan.shutdown(mode: .hold, holdIsDown: true) == .keyUp,
+            expect(VoiceTriggerPlan.shutdown(mode: .hold, holdIsDown: true, doubleSessionActive: false) == .keyUp,
                    "hold shutdown 仍对称释放，避免修饰键粘住")
-            expect(VoiceTriggerPlan.shutdown(mode: nil, holdIsDown: true) == .keyUp,
+            expect(VoiceTriggerPlan.shutdown(mode: nil, holdIsDown: true, doubleSessionActive: false) == .keyUp,
                    "无锁存配置时 shutdown 仍释放按着的键")
+
+            var sm = VoiceTriggerStateMachine()
+            let doubleCfg = VoiceTriggerConfig(keyName: "right_option", mode: .double, imeBundlePrefix: "com.bytedance.inputmethod")
+            expect(sm.begin(config: doubleCfg, nowNs: 1_000_000_000).emission == .doubleTap, "double 完整周期开始发双击")
+            expect(sm.end(fallbackConfig: doubleCfg) == .emitAndRestore(.init(config: doubleCfg, emission: .tap)),
+                   "double 完整周期结束发单击并恢复输入法")
         }
 
         print(failures == 0 ? "SELF-TEST PASS" : "SELF-TEST FAIL (\(failures))")
