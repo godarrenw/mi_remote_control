@@ -573,6 +573,7 @@ final class KeyMapperApp: HIDEngineDelegate, MappingEngineDelegate {
     init(config: MappingConfig, verbose: Bool) {
         self.verbose = verbose
         engine = MappingEngine(config: config, runner: runner, delegate: self)
+        runner.onMacroModeChange = { [weak engine] in engine?.cancelMouseScroll() }
         // 启动时用当前前台 app seed（忽略自己）。
         let myPid = ProcessInfo.processInfo.processIdentifier
         if let front = NSWorkspace.shared.frontmostApplication, front.processIdentifier != myPid {

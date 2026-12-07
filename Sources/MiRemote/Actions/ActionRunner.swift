@@ -87,6 +87,7 @@ final class ActionRunner: ActionRunning, @unchecked Sendable {
 
     private let source = CGEventSource(stateID: .combinedSessionState)
     private let mouseScrollEnabled = OSAllocatedUnfairLock(initialState: true)
+    var onMacroModeChange: (() -> Void)?
 
     /// M5 v2 浮层动作出口：GUI 模式接线（OverlayCenter，主线程自行切换）；
     /// CLI 模式无 GUI，保持 nil，仅记日志。写主线程/读引擎线程，赋值一次后只读。
@@ -115,7 +116,15 @@ final class ActionRunner: ActionRunning, @unchecked Sendable {
         case .focusInput:                   FocusInput.perform()
         case .mouseMode:                    MouseMode.shared.toggle()
         case .mouseScroll(let scroll):      mouseScroll(scroll)
-        case .macro(let steps):             MacroEngine.shared.run(steps, runner: self)
+        case .macro(let steps):
+            MacroEngine.shared.run(steps, runner: self) { [weak self] step in
+                switch step {
+                case .mouseMode, .system("mission_control"):
+                    self?.onMacroModeChange?()
+                default:
+                    break
+                }
+            }
         case .voice, .layerMomentary, .layerToggle, .none:
             // 这些由 MappingEngine / ATVV 侧处理，ActionRunner 忽略。
             log("ignore action handled elsewhere: \(action)")

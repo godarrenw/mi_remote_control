@@ -116,8 +116,10 @@ CoreBluetooth without the system taking it over. See [DESIGN.md](DESIGN.md) (Chi
 | Voice | Hold to talk → text | — |
 | Power | Display sleep | Toggle mouse mode (D-pad moves pointer, OK = click) |
 
-**Scroll with the volume buttons.** In Key Mapping, set Volume + and Volume − to Mouse Scroll
-Up and Down under Tap. Leave Hold empty to scroll continuously until you release the button.
+**Scroll with the volume buttons.** In Key Mapping (按键映射), set Volume + and Volume − under
+Tap (短按) to Mouse Scroll (鼠标滚轮), then choose Up (向上) or Down (向下). Leave Hold (长按)
+empty to scroll continuously until you release the button. Per-app mappings inherit global Hold
+actions when left empty, so clear the global Hold action if one is set.
 Scrolling follows the mouse pointer. Hover over the conversation history to scroll while the
 input box keeps keyboard focus for typing or dictation.
 
