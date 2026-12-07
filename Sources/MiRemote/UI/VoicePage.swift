@@ -154,7 +154,7 @@ struct VoicePage: View {
                                 }
                             }
                         }
-                        Text("这里设置的是遥控器开始传音时，MiRemote 向当前 App 发送的快捷键。请先在对应语音工具里设成同一个键。")
+                        Text("这里设置的是遥控器开始传音时，MiRemote 向当前 App 发送的快捷键。请先在对应语音工具里设成同一个键和同一种触发方式：按住说话 = 按下保持、松开抬起；单击 = 按一下遥控器开关一次（松开不再补发）；双击 = 按下发双击开始、松开发单击结束。")
                             .font(.footnote).foregroundStyle(.secondary)
                     }
                     .padding(Spacing.cardPadding)
