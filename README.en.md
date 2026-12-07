@@ -130,6 +130,9 @@ are in [DESIGN.md §3](DESIGN.md) (Chinese).
 
 ![MiRemote settings UI](docs/screenshot-main.png)
 
+The gesture section in the screenshot maps OK + D-pad combinations. All four directions start unassigned.
+Open Key Mapping, select OK, and assign an action to a direction in the gesture section.
+
 _(voice-typing demo GIF to come)_
 
 ## FAQ

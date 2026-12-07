@@ -156,6 +156,13 @@ enum ActionSummary {
         }
     }
 
+    static func describeGesture(_ action: Action?) -> String {
+        guard let action else { return "无" }
+        if action == .none { return "已禁用" }
+        if !action.canRunAsOKGesture { return "\(describe(action))（手势不支持）" }
+        return describe(action)
+    }
+
     /// 浮层名 → 中文显示（与 OverlayCenter.Kind 一致）。
     static let overlayNames: [(value: String, display: String)] = [
         ("window_picker", "窗口选择器浮层"),

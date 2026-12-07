@@ -182,7 +182,7 @@ struct MappingDetailView: View {
             let names = ["up": "↑", "down": "↓", "left": "←", "right": "→"]
             for direction in ["up", "down", "left", "right"] {
                 if let action = gestures[direction] {
-                    parts.append("按住 OK+\(names[direction]!)：\(ActionSummary.describe(action))")
+                    parts.append("按住 OK+\(names[direction]!)：\(ActionSummary.describeGesture(action))")
                 }
             }
         }
