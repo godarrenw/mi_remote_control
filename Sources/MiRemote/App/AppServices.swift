@@ -511,16 +511,17 @@ final class VoiceBridgeApp: ATVVBridgeDelegate {
 
 // MARK: - M2 按键映射接线
 
-final class KeyMapperApp: HIDEngineDelegate, MappingEngineDelegate {
+final class KeyMapperApp: MappingEngineDelegate {
     let runner = ActionRunner()
     var engine: MappingEngine!
     let verbose: Bool
 
     /// GUI 状态反馈钩子。
     var onLayerChanged: ((Int) -> Void)?
-    var onSeizeState: ((Bool) -> Void)?
-    /// 引擎路径上的每个按键事件（GUI「按下即亮」）。回调线程=事件来源线程。
+    let inputGate = KeyInputGate(permissionsGranted: KeyInputService.permissionsGranted)
+    /// 原始按键事件，用于 GUI 按键高亮与识别。
     var onButtonEvent: ((ButtonEvent) -> Void)?
+    var onInputClosed: (() -> Void)?
     var onActiveApplication: ((String?) -> Void)?
 
     /// 最近一个「非本进程」的前台应用（防止本 App 自己的设置窗口污染 per-app profile）。
@@ -572,7 +573,7 @@ final class KeyMapperApp: HIDEngineDelegate, MappingEngineDelegate {
 
     init(config: MappingConfig, verbose: Bool) {
         self.verbose = verbose
-        engine = MappingEngine(config: config, runner: runner, delegate: self)
+        engine = MappingEngine(config: config, runner: runner, delegate: self, inputGate: inputGate)
         runner.onMacroModeChange = { [weak engine] in engine?.cancelMouseScroll() }
         // 启动时用当前前台 app seed（忽略自己）。
         let myPid = ProcessInfo.processInfo.processIdentifier
@@ -611,16 +612,11 @@ final class KeyMapperApp: HIDEngineDelegate, MappingEngineDelegate {
     func hidLog(_ message: String) { if verbose { log("HID \(message)") } }
     func hidButton(_ event: ButtonEvent) {
         if verbose { log("KEY \(event.key.rawValue) \(event.isDown ? "↓" : "↑")") }
-        onButtonEvent?(event)
         // M5 v2：Home 长按教程浮层改走引擎的 hold=.overlay("tutorial") 常规路径，
         // 浮层打开后由 uiCapture 捕获后续按键（含再按 Home 关闭）。
         engine.handle(event)
     }
 
-    func hidSeizeState(_ exclusive: Bool) {
-        log(exclusive ? "按键已独占接管" : "按键降级为监听模式（系统仍会响应原始按键）")
-        onSeizeState?(exclusive)
-    }
     func mappingLog(_ message: String) { if verbose { log("MAP \(message)") } }
     func layerChanged(_ layer: Int) {
         log("层 → \(layer)")
@@ -649,23 +645,6 @@ private final class VoiceRuleStore: @unchecked Sendable {
         lock.unlock()
         return VoiceTriggerRouting.resolve(snapshotRules, bundleID: snapshotBundle)
     }
-}
-
-/// IOHID 监听通道的过滤器：只放行"系统天然忽略"的键（如 back 0xF1），
-/// 其余键由 hidutil 中转 + CGEventTap 处理，这里放行会造成双触发。
-final class IOHIDOnlyFilter: HIDEngineDelegate {
-    let target: KeyMapperApp
-    let allowed: Set<RemoteKey> = [.back]
-    /// 所有原始按键事件（含被过滤不进引擎的），GUI「识别按键」学习模式用。
-    var onRawButton: ((ButtonEvent) -> Void)?
-    init(_ target: KeyMapperApp) { self.target = target }
-    func hidLog(_ message: String) { target.hidLog(message) }
-    func hidButton(_ event: ButtonEvent) {
-        target.hidLog("IOHID读到 \(event.key.rawValue) \(event.isDown ? "↓" : "↑")")
-        onRawButton?(event)
-        if allowed.contains(event.key) { target.hidButton(event) }
-    }
-    func hidSeizeState(_ exclusive: Bool) {} // 监听模式，无独占概念
 }
 
 // MARK: - 服务容器（CLI/GUI 共用的接线）
@@ -703,14 +682,12 @@ final class AppServices {
     /// 等待批准提醒：本地 socket 收 Claude Code hook 事件（GUI/CLI 服务模式都监听）。
     let eventListener = EventListener()
     private(set) var keyMapper: KeyMapperApp?
-    private(set) var tapEngine: TapEngine?
-    private(set) var hidFilter: IOHIDOnlyFilter?
-    private(set) var hidEngine: HIDEngine?
+    private var keyInput: KeyInputService?
     private(set) var started = false
     private let voiceRuleStore = VoiceRuleStore()
-    /// 睡眠/唤醒/设备事件的 observer tokens：stop 时逐个移除（否则旧服务无法释放、
-    /// 重新 start 会叠加回调；闭包内一律弱捕获 tap/km 作为第二道防线）。
+    /// 睡眠与唤醒订阅由 stop 移除。
     private var workspaceObservers: [NSObjectProtocol] = []
+    private var exitSignals: [DispatchSourceSignal] = []
 
     /// 启动期语音触发三级合并（纯函数，供自测）：内置默认 ← 配置 global 规则 ← CLI 标志。
     /// cliIME 双层 Optional：nil=CLI 未给；.some(nil)=--ime none（不切输入法）；.some(v)=指定前缀。
@@ -761,14 +738,14 @@ final class AppServices {
     func start() {
         guard !started else { return }
         started = true
-        KeyRemapper.log = { log("HIDUTIL \($0)") }
-        switch KeyRemapper.cleanResidualMapping() {
-        case .cleaned(let count):
-            log("检测到上次异常退出残留（\(count) 条 hidutil 中转映射），已清理")
-        case .cleanFailed:
-            log("检测到上次异常退出残留，但清理失败（可运行 --doctor 重试）")
-        case .none, .queryFailed:
-            break
+        exitSignals = [SIGINT, SIGTERM, SIGHUP].map { number in
+            signal(number, SIG_IGN)
+            let source = DispatchSource.makeSignalSource(signal: number, queue: .main)
+            source.setEventHandler { [weak self] in
+                exit(self?.stop() == false ? EXIT_FAILURE : EXIT_SUCCESS)
+            }
+            source.resume()
+            return source
         }
         if options.keys {
             let config = loadOrCreateConfig(at: options.configPath)
@@ -785,53 +762,28 @@ final class AppServices {
             }
             // app_mru_back 动作出口：切到 MRU 栈里的上一个外部 App（P6 核心侧）。
             ActionRunner.onAppMRUBack = { [weak km] in km?.activateMRUBack() }
-            let tap = TapEngine(delegate: km)
-            tap.router = km.engine  // 方向键三态分流的快照来源
-            let filter = IOHIDOnlyFilter(km)
-            let hid = HIDEngine(delegate: filter)
+            let input = KeyInputService(target: km, health: health)
             keyMapper = km
-            tapEngine = tap
-            hidFilter = filter
-            hidEngine = hid
+            keyInput = input
             health.setKeysEnabled(true)
-            km.onSeizeState = { [weak health] alive in health?.setTapAlive(alive) }
-            // tap 与映射是两个独立健康源：映射在位状态由 TapEngine 的安装结果直接上报。
-            tap.onMappingState = { [weak health] installed in
-                health?.setMappingInstalled(installed)
-            }
-            health.reinstallMapping = { [weak tap] in
-                tap?.reinstallMapping(reason: "周期健康检查发现映射缺失")
-            }
-            // 暂停遥控：引擎是唯一事实源，联动 TapEngine（卸/装 hidutil 映射）
-            // 与 HealthMonitor（暂停位让健康判定/自动重装豁免）。
-            km.engine.onSuspendChanged = { [weak tap, weak health] suspended in
+            km.engine.onSuspendChanged = { [weak input, weak health] suspended in
                 health?.setSuspended(suspended)
-                tap?.setSuspended(suspended)
-            }
-            // 映射生命周期：蓝牙重连后设备服务重建，hidutil 映射可能失效 → 幂等重装；
-            // 设备移除 / 系统睡眠可能丢 keyUp → 复位引擎与 tap 的按压状态。
-            hid.onDeviceMatched = { [weak tap] in tap?.reinstallMapping(reason: "设备重连") }
-            hid.onDeviceRemoved = { [weak km, weak tap] in
-                km?.engine.resetInputState(reason: "设备移除")
-                tap?.resetPressState()
+                DispatchQueue.main.async { input?.setSuspended(suspended) }
             }
             let wsnc = NSWorkspace.shared.notificationCenter
             workspaceObservers.append(wsnc.addObserver(
-                forName: NSWorkspace.didWakeNotification, object: nil, queue: nil) { [weak tap] _ in
-                tap?.reinstallMapping(reason: "系统唤醒")
+                forName: NSWorkspace.didWakeNotification, object: nil, queue: .main) { [weak input] _ in
+                input?.setSleeping(false)
             })
             workspaceObservers.append(wsnc.addObserver(
-                forName: NSWorkspace.willSleepNotification, object: nil, queue: nil) { [weak km, weak tap] _ in
-                km?.engine.resetInputState(reason: "系统睡眠")
-                tap?.resetPressState()
+                forName: NSWorkspace.willSleepNotification, object: nil, queue: .main) { [weak input] _ in
+                input?.setSleeping(true)
             })
             workspaceObservers.append(wsnc.addObserver(
                 forName: NSWorkspace.activeSpaceDidChangeNotification, object: nil, queue: nil) { [weak km] _ in
                 km?.engine.cancelMouseScroll()
             })
-            tap.start()
-            hid.start()
-            log("按键映射已启用（hidutil 中转 + CGEventTap + IOHID 监听兜底）")
+            input.start()
         }
         eventListener.log = { log("EVENT \($0)") }
         eventListener.onEvent = { event in
@@ -843,20 +795,25 @@ final class AppServices {
         bridge.start()
     }
 
-    /// 停止并恢复系统状态（hidutil 中转恢复、语音断开、shell 进程组清扫）。幂等。
-    func stop() {
-        guard started else { return }
+    /// 停止并恢复系统状态（HID 映射恢复、语音断开、shell 进程组清扫）。幂等。
+    @discardableResult
+    func stop() -> Bool {
+        guard started else { return true }
         started = false
         keyMapper?.runner.disableMouseScroll()
         keyMapper?.engine.cancelMouseScroll()
+        let restored = keyInput?.stop() ?? true
+        for source in exitSignals {
+            source.cancel()
+            signal(Int32(source.handle), SIG_DFL)
+        }
+        exitSignals.removeAll()
         eventListener.stop()
         health.stop()
         // 先同步排空 ATVV 队列，再从生命周期线程收尾 VoiceBridgeApp；否则首帧回调
         // 可在 forceEnd 之后重新 begin，CLI 紧接 exit 时还会截断 BLE teardown。
         bridge.stopAndWait()
         voiceApp.forceEndSessionIfActive()   // 同步松触发键、还原输入法/麦克风
-        tapEngine?.stop() // 恢复 hidutil 映射
-        hidEngine?.stop()
         // observer / 回调解除：旧服务对象可释放，重新 start 不叠加回调。
         let wsnc = NSWorkspace.shared.notificationCenter
         workspaceObservers.forEach { wsnc.removeObserver($0) }
@@ -865,7 +822,8 @@ final class AppServices {
         ActionRunner.onAppMRUBack = nil
         // shell 动作派生的活动进程组：TERM→KILL 清扫，超时承诺随服务生命周期兑现。
         ShellProcessRegistry.shared.terminateAll()
-        log("服务已停止，hidutil 中转已恢复")
+        log("服务已停止")
+        return restored
     }
 
     /// 热加载映射配置（UI 写回 config.json 后调用）。
@@ -876,22 +834,28 @@ final class AppServices {
         keyMapper?.engine.setConfig(config)
     }
 
-    /// 体检「重建通道」：重装 hidutil 映射（TapEngine 内部含 tap 健康自愈）。
     /// 暂停/恢复遥控（UI 菜单栏面板的暂停 toggle 入口）。幂等。
     func setRemoteSuspended(_ suspended: Bool) {
+        if suspended { keyInput?.setSuspended(true) }
         keyMapper?.engine.setSuspended(suspended)
     }
 
     /// 只读：遥控是否处于暂停态（按键服务未启动时视为未暂停）。
     var isRemoteSuspended: Bool { keyMapper?.engine.isSuspended ?? false }
 
-    func reinstallMapping() {
-        tapEngine?.reinstallMapping(reason: "体检修复")
+    func reinstallMapping(completion: @escaping (Bool) -> Void) {
+        guard let keyInput else { completion(false); return }
+        keyInput.repairMapping(completion: completion)
     }
 
-    func runRepair() -> RepairReport {
-        HealthMonitor.runRepair(runtime: health.sourcesSnapshot) { [weak self] in
-            self?.reinstallMapping()
+    func runRepair(completion: @escaping (RepairReport) -> Void) {
+        let before = health.sourcesSnapshot
+        guard before.keysEnabled, !before.suspended else {
+            completion(HealthMonitor.runRepair(runtime: before))
+            return
+        }
+        reinstallMapping { verified in
+            completion(HealthMonitor.runRepair(runtime: before) { verified })
         }
     }
 }

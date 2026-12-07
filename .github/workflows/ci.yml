@@ -13,8 +13,12 @@ jobs:
       - name: 工具链信息
         run: swiftc --version && xcodebuild -version && sw_vers
       - name: 构建
+        id: build
         run: ./build.sh
+      - name: 单元测试
+        run: swift test --disable-xctest
       - name: 自检
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
         # FAIL 行转成 ::error 注解：Actions 日志需登录才能看，注解走公开 API 可匿名读，
         # 便于在无 gh 登录的环境远程诊断 CI 失败。
         run: |

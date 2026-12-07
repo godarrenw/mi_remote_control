@@ -237,8 +237,8 @@ final class OverlayCenter {
         installEscMonitor()
         showHintBar(HintBarCatalog.hints(for: kind))
         // 捕获遥控键：浮层期间事件不走动作分发（引擎 mainDispatch 保证主线程回调）。
-        engine?.setOverlayCapture { [weak self] event in
-            MainActor.assumeIsolated { self?.handleKey(event) }
+        engine?.setOverlayCapture { [weak self] event, isCurrent in
+            MainActor.assumeIsolated { self?.handleKey(event, isCurrent: isCurrent) }
         }
     }
 
@@ -290,7 +290,7 @@ final class OverlayCenter {
 
     // MARK: 遥控键路由（uiCapture 捕获回调，主线程）
 
-    private func handleKey(_ event: ButtonEvent) {
+    private func handleKey(_ event: ButtonEvent, isCurrent: @escaping @Sendable () -> Bool) {
         guard let active else { return }
         if active == .appWheel {
             restartWheelIdleTimer()
@@ -302,13 +302,18 @@ final class OverlayCenter {
             return
         }
         switch active {
-        case .windowPicker: handlePickerKey(event.key)
-        case .systemMenu:   handleMenuKey(event.key)
+        case .windowPicker: handlePickerKey(event.key, isCurrent: isCurrent)
+        case .systemMenu:   handleMenuKey(event.key, isCurrent: isCurrent)
         case .appWheel:     handleWheelKey(event.key)
         case .tutorial:
             // 再按 Home / 返回 / OK 关闭；其余键吞掉（教程页不该有副作用）。
             if event.key == .home || event.key == .back || event.key == .ok { close() }
         }
+    }
+
+    func cancelRemotePresses() {
+        stopRepeat()
+        cancelConfirm(refresh: true)
     }
 
     /// 松键：结束按住连发；OK 松开撤销危险动作确认（gamepad-ux D2/D3）。
@@ -319,14 +324,19 @@ final class OverlayCenter {
 
     // MARK: 按住加速（gamepad-ux D3：立即 1 步 → 400ms 起 130ms/步 → 1.5s 后 65ms/步）
 
-    private func startRepeat(_ key: RemoteKey, step: @escaping @MainActor () -> Void) {
+    private func startRepeat(_ key: RemoteKey, isCurrent: @escaping @Sendable () -> Bool,
+                             step: @escaping @MainActor () -> Void) {
         stopRepeat()
         repeatKey = key
         let startedAt = Date()
         let t = Timer(timeInterval: 0.13, repeats: true) { [weak self] timer in
             Task { @MainActor in
-                guard let self, self.repeatKey == key, self.active != nil else {
+                guard let self, self.repeatTimer === timer else {
                     timer.invalidate()
+                    return
+                }
+                guard isCurrent() else {
+                    self.stopRepeat()
                     return
                 }
                 step()
@@ -350,14 +360,14 @@ final class OverlayCenter {
         sync()
     }
 
-    private func handlePickerKey(_ key: RemoteKey) {
+    private func handlePickerKey(_ key: RemoteKey, isCurrent: @escaping @Sendable () -> Bool) {
         switch key {
         case .left:
             pickerStep(-1)
-            startRepeat(key) { [weak self] in self?.pickerStep(-1) }
+            startRepeat(key, isCurrent: isCurrent) { [weak self] in self?.pickerStep(-1) }
         case .right:
             pickerStep(1)
-            startRepeat(key) { [weak self] in self?.pickerStep(1) }
+            startRepeat(key, isCurrent: isCurrent) { [weak self] in self?.pickerStep(1) }
         case .menu:
             // 菜单键固定三段：第一下已打开“全局跨桌面”；
             // 第二下切“当前 App”；第三下关闭。
@@ -393,16 +403,16 @@ final class OverlayCenter {
         sync()
     }
 
-    private func handleMenuKey(_ key: RemoteKey) {
+    private func handleMenuKey(_ key: RemoteKey, isCurrent: @escaping @Sendable () -> Bool) {
         switch key {
         case .up, .down, .left, .right:
             cancelConfirm(refresh: false)
             menuStep(key)
-            startRepeat(key) { [weak self] in self?.menuStep(key) }
+            startRepeat(key, isCurrent: isCurrent) { [weak self] in self?.menuStep(key) }
         case .ok:
             let item = SystemMenuCatalog.items[menuIndex]
             if item.dangerous {
-                beginConfirm(item: item)
+                beginConfirm(isCurrent: isCurrent)
             } else {
                 close()
                 // 先关浮层再执行：目标动作（如聚焦输入框）需要落在真实前台 App 上。
@@ -417,15 +427,18 @@ final class OverlayCenter {
 
     // MARK: 危险动作 hold-to-confirm（OK 按住 0.6s 填充环，中途松开取消）
 
-    private func beginConfirm(item: SystemMenuItem) {
+    private func beginConfirm(isCurrent: @escaping @Sendable () -> Bool) {
         guard confirmingIndex == nil else { return }
         confirmingIndex = menuIndex
         let index = menuIndex
         sync()
-        let t = Timer(timeInterval: SystemMenuCatalog.confirmHoldSeconds, repeats: false) { [weak self] _ in
+        let t = Timer(timeInterval: SystemMenuCatalog.confirmHoldSeconds, repeats: false) { [weak self] timer in
             Task { @MainActor in
-                guard let self, self.confirmingIndex == index else { return }
-                self.confirmingIndex = nil
+                guard let self, self.confirmTimer === timer, self.confirmingIndex == index else { return }
+                guard isCurrent() else {
+                    self.cancelConfirm(refresh: true)
+                    return
+                }
                 self.close()
                 self.runner.run(SystemMenuCatalog.items[index].action)
             }

@@ -51,8 +51,7 @@ final class MouseMode: @unchecked Sendable {
     private var idleSeq = 0
     private let source = CGEventSource(stateID: .combinedSessionState)
 
-    /// active 的无阻塞只读镜像：TapEngine 在 tap 回调热路径分流方向键时读取，
-    /// 不能 q.sync（避免热路径跨队列同步）。写方仅 activate/deactivateLocked。
+    /// 方向键路由和状态界面使用的只读镜像。
     private let activeFlag = OSAllocatedUnfairLock(initialState: false)
 
     var isActive: Bool { activeFlag.withLock { $0 } }

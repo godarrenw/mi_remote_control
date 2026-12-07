@@ -469,9 +469,12 @@ final class AppModel: ObservableObject {
         remoteSuspended = services?.isRemoteSuspended ?? false
     }
 
-    func runHealthRepair() -> String {
-        guard let report = services?.runRepair() else { return "引擎未运行，已跳过运行时修复" }
-        return report.lines().joined(separator: "；")
+    func runHealthRepair(completion: @escaping (String) -> Void) {
+        guard let services else {
+            completion("引擎未运行，已跳过运行时修复")
+            return
+        }
+        services.runRepair { completion($0.lines().joined(separator: "；")) }
     }
 
     func noteLevel(_ rms: Float) {

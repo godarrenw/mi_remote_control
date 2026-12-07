@@ -11,11 +11,10 @@ import IOKit.hid
 /// IOHIDManager「seize 失败 → Close → 重开」后，重开虽返回 success，
 /// 已枚举设备却不会真正重新打开——InputValue 回调永远收不到事件
 /// （即交接文档记录的 back 键 0xF1 事件数=0 的根因）。
-/// 系统默认行为的抑制由 hidutil 中转 + CGEventTap 负责（见 KeyRemapper）。
+/// KeyRemapper 负责设备限定的 F21 映射。
 ///
 /// `@unchecked Sendable`: IOHIDManager 的回调在我们调度的 runloop 线程上执行
-/// （这里是主 runloop），实例被以 opaque 指针形式传进 C 回调，无可变状态；
-/// delegate 为 weak 只读。
+/// （这里是主 runloop），与生命周期操作串行。
 final class HIDEngine: @unchecked Sendable {
 
     private static var vendorID: Int  { RemoteIdentity.vendorID }
@@ -27,10 +26,10 @@ final class HIDEngine: @unchecked Sendable {
     private weak var delegate: HIDEngineDelegate?
     private var manager: IOHIDManager?
 
-    /// 设备接入/移除通知（main 接线：蓝牙重连后重装 hidutil 映射 / 移除后复位输入状态）。
-    /// 回调线程 = manager 调度的 runloop 线程。
-    var onDeviceMatched: (() -> Void)?
-    var onDeviceRemoved: (() -> Void)?
+    private var devices: Set<ObjectIdentifier> = []
+    var hasDevice: Bool { !devices.isEmpty }
+    var onDevicesChanged: (() -> Void)?
+    var discardEventsBefore: UInt64 = 0
 
     init(delegate: HIDEngineDelegate?) {
         self.delegate = delegate
@@ -38,8 +37,8 @@ final class HIDEngine: @unchecked Sendable {
 
     // MARK: - 生命周期
 
-    func start() {
-        guard manager == nil else { return }
+    func start() -> Bool {
+        guard manager == nil else { return true }
 
         let mgr = IOHIDManagerCreate(kCFAllocatorDefault, IOOptionBits(IOOptionBits(kIOHIDOptionsTypeNone)))
         self.manager = mgr
@@ -62,12 +61,13 @@ final class HIDEngine: @unchecked Sendable {
 
         // 只走监听模式，绝不 seize——失败后 Close 重开会让 manager 收不到任何事件。
         let ret = IOHIDManagerOpen(mgr, IOOptionBits(kIOHIDOptionsTypeNone))
-        if ret == kIOReturnSuccess {
-            delegate?.hidLog("HID: 监听模式已打开")
-        } else {
+        guard ret == kIOReturnSuccess else {
             delegate?.hidLog(String(format: "HID: 打开失败 0x%08X（需要输入监控权限？）", ret))
+            stop()
+            return false
         }
-        delegate?.hidSeizeState(false)
+        delegate?.hidLog("HID: 监听模式已打开")
+        return true
     }
 
     func stop() {
@@ -75,11 +75,13 @@ final class HIDEngine: @unchecked Sendable {
         IOHIDManagerUnscheduleFromRunLoop(mgr, CFRunLoopGetMain(), CFRunLoopMode.commonModes.rawValue)
         IOHIDManagerClose(mgr, IOOptionBits(kIOHIDOptionsTypeNone))
         manager = nil
+        devices.removeAll()
     }
 
     // MARK: - 事件处理（回调线程）
 
     private func handleInputValue(_ value: IOHIDValue) {
+        guard IOHIDValueGetTimeStamp(value) >= discardEventsBefore else { return }
         let element = IOHIDValueGetElement(value)
         let usagePage = IOHIDElementGetUsagePage(element)
         guard usagePage == Self.keyboardUsagePage else { return }
@@ -101,24 +103,24 @@ final class HIDEngine: @unchecked Sendable {
 
     private func handleDeviceMatched(_ device: IOHIDDevice) {
         delegate?.hidLog("HID: 设备接入")
-        onDeviceMatched?()
+        if devices.insert(ObjectIdentifier(device)).inserted { onDevicesChanged?() }
     }
 
     private func handleDeviceRemoved(_ device: IOHIDDevice) {
         delegate?.hidLog("HID: 设备移除")
-        onDeviceRemoved?()
+        if devices.remove(ObjectIdentifier(device)) != nil { onDevicesChanged?() }
     }
 
     // MARK: - C 回调蹦床（无捕获，可转 @convention(c) 指针）
 
-    private static let inputValueCallback: IOHIDValueCallback = { context, _, _, value in
-        guard let context else { return }
+    private static let inputValueCallback: IOHIDValueCallback = { context, result, _, value in
+        guard result == kIOReturnSuccess, let context else { return }
         let engine = Unmanaged<HIDEngine>.fromOpaque(context).takeUnretainedValue()
         engine.handleInputValue(value)
     }
 
-    private static let deviceMatchedCallback: IOHIDDeviceCallback = { context, _, _, device in
-        guard let context else { return }
+    private static let deviceMatchedCallback: IOHIDDeviceCallback = { context, result, _, device in
+        guard result == kIOReturnSuccess, let context else { return }
         let engine = Unmanaged<HIDEngine>.fromOpaque(context).takeUnretainedValue()
         engine.handleDeviceMatched(device)
     }

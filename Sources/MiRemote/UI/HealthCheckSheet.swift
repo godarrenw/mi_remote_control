@@ -20,6 +20,7 @@ struct HealthCheckSheet: View {
 
     @State private var items: [Item] = []
     @State private var checked = false
+    @State private var repairing = false
 
     private var problems: Int { items.filter { $0.state == .bad || $0.state == .warn }.count }
     private var permissionsNeedRestart: Bool {
@@ -82,10 +83,14 @@ struct HealthCheckSheet: View {
                         .help("授权后重启 App，让新权限进入按键通道")
                 }
                 Button("尝试自动修复") {
-                    let msg = model.runHealthRepair()
-                    log("体检修复: \(msg)")
-                    runChecks()
+                    repairing = true
+                    model.runHealthRepair { msg in
+                        repairing = false
+                        log("体检修复: \(msg)")
+                        runChecks()
+                    }
                 }
+                .disabled(repairing)
             }
         }
         .padding(20)
@@ -110,7 +115,7 @@ struct HealthCheckSheet: View {
             Item(id: "im", name: "输入监控权限"),
             Item(id: "remote", name: "遥控器连接"),
             Item(id: "blackhole", name: "BlackHole 虚拟声卡"),
-            Item(id: "tap", name: "事件注入通道"),
+            Item(id: "input", name: "遥控器按键通道"),
             Item(id: "config", name: "配置文件"),
         ]
         // 逐项点亮（有节奏，让用户感到"在认真检查"）
@@ -143,12 +148,16 @@ struct HealthCheckSheet: View {
                     : (.warn, "遥控器麦克风模式不可用（不用语音可忽略）", "去下载",
                        { if let u = r.guideURL { NSWorkspace.shared.open(u) } })
             }),
-            ("tap", { [weak model] in
+            ("input", { [weak model] in
                 guard let model, let services = model.services, services.started else {
                     return (.warn, "引擎未运行（预览模式）", nil, nil)
                 }
-                return model.degraded
-                    ? (.bad, "按键注入通道已断开", "重建通道", { services.reinstallMapping() })
+                let state = services.health.sourcesSnapshot
+                if state.suspended { return (.warn, "遥控已暂停", nil, nil) }
+                return !state.listenerAlive || !state.mappingInstalled
+                    ? (.bad, "按键通道未就绪", "重建通道", {
+                        services.reinstallMapping { _ in runChecks() }
+                    })
                     : (.ok, "", nil, nil)
             }),
             ("config", { [weak model] in

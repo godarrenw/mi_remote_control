@@ -9,5 +9,7 @@ let package = Package(
             name: "MiRemote",
             path: "Sources/MiRemote"
         ),
-    ]
+        .testTarget(name: "MiRemoteTests", dependencies: ["MiRemote"]),
+    ],
+    swiftLanguageModes: [.v5]
 )

@@ -55,6 +55,13 @@ extension PCMSink {
 enum RemoteKey: String, CaseIterable, Codable {
     case power, voice, up, down, left, right, ok, back, home, menu, tv, volUp, volDown
 
+    var isDirection: Bool {
+        switch self {
+        case .up, .down, .left, .right: return true
+        default: return false
+        }
+    }
+
     static let usageMap: [UInt32: RemoteKey] = [
         0x66: .power, 0x3E: .voice,
         0x52: .up, 0x51: .down, 0x50: .left, 0x4F: .right, 0x28: .ok,
@@ -73,8 +80,6 @@ struct ButtonEvent {
 protocol HIDEngineDelegate: AnyObject {
     func hidLog(_ message: String)
     func hidButton(_ event: ButtonEvent)
-    /// true=独占(seize)成功；false=降级为监听模式
-    func hidSeizeState(_ exclusive: Bool)
 }
 
 struct MouseScroll: Equatable {
@@ -283,6 +288,13 @@ struct MappingConfig: Codable {
 /// 动作执行器（ActionRunner 实现；MappingEngine 调用）
 protocol ActionRunning: AnyObject {
     func run(_ action: Action)
+    func runBaseArrow(_ name: String, repeating: Bool)
+}
+
+extension ActionRunning {
+    func runBaseArrow(_ name: String, repeating: Bool) {
+        run(.keyStroke(key: name, mods: []))
+    }
 }
 
 /// 映射引擎对外事件
