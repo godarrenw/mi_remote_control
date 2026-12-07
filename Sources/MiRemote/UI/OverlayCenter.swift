@@ -206,6 +206,9 @@ final class OverlayCenter {
     private var pickerEntries: [WindowSwitcher.PickerEntry] = []
     private var pickerIndex = 0
     private var pickerCurrentAppOnly = false
+    private var pickerGeneration = 0
+    private var pickerFilterTask: Task<Void, Never>?
+    private var pickerUserNavigated = false
     private let thumbnails = PickerThumbnailController()
     // 系统功能菜单状态
     private var menuIndex = 0
@@ -298,6 +301,9 @@ final class OverlayCenter {
         overlayIdleTimer = nil
         stopRepeat()
         cancelConfirm(refresh: false)
+        pickerGeneration &+= 1
+        pickerFilterTask?.cancel()
+        pickerFilterTask = nil
         thumbnails.deactivate()
         // 消失过渡：SwiftUI 侧 kind→nil 驱动缩放淡出，动画结束后仅 orderOut（面板常驻不销毁）
         withAnimation(Motion.overlay) { uiState.kind = nil }
@@ -401,6 +407,7 @@ final class OverlayCenter {
 
     private func pickerStep(_ delta: Int) {
         guard !pickerEntries.isEmpty else { return }
+        pickerUserNavigated = true
         pickerIndex = (pickerIndex + delta + pickerEntries.count) % pickerEntries.count
         sync()
     }
@@ -543,16 +550,57 @@ final class OverlayCenter {
     }
 
     private func reloadPickerEntries() {
-        let existing = Set(WindowSwitcher.allWindows().map(\.windowID))
-        services?.keyMapper?.windowMRU.pruneTo(existing: existing)
-        thumbnails.prune(keeping: existing)
-        let picked = WindowSwitcher.pickerEntries(currentAppOnly: pickerCurrentAppOnly,
-                                                  frontPid: frontApp?.processIdentifier)
-        pickerEntries = picked.entries
-        pickerIndex = picked.selected
+        pickerGeneration &+= 1
+        let gen = pickerGeneration
+        pickerFilterTask?.cancel()
+        pickerFilterTask = nil
+        pickerUserNavigated = false
+
+        let snapshot = WindowSwitcher.pickerSnapshot(currentAppOnly: pickerCurrentAppOnly,
+                                                     frontPid: frontApp?.processIdentifier)
+        services?.keyMapper?.windowMRU.pruneTo(existing: snapshot.allWindowIDs)
+        thumbnails.prune(keeping: snapshot.allWindowIDs)
+        pickerEntries = snapshot.entries
+        pickerIndex = snapshot.selected
         // 缩略图：先用缓存铺首帧，再异步抓新图逐张刷新；若取窗失败或撤权则同步清掉界面副本
         let ids = pickerEntries.map(\.window.windowID)
         thumbnails.reload(ids: ids, into: uiState)
+
+        // 首帧不等待任何 AX 查询；仅当存在不在屏的有标题多窗 App 时在后台预算内异步过滤幽灵窗口
+        guard WindowSwitcher.hasGhostFilterCandidates(
+            snapshot.mruOrdered,
+            onScreenIDs: snapshot.onScreenIDs,
+            hiddenPIDs: snapshot.hiddenPIDs
+        ) else { return }
+
+        let mruOrdered = snapshot.mruOrdered
+        let onScreenIDs = snapshot.onScreenIDs
+        let hiddenPIDs = snapshot.hiddenPIDs
+        pickerFilterTask = Task.detached(priority: .userInitiated) { [weak self] in
+            let filtered = WindowSwitcher.dropGhosts(
+                mruOrdered,
+                onScreenIDs: onScreenIDs,
+                hiddenPIDs: hiddenPIDs,
+                budget: WindowSwitcher.defaultGhostFilterBudget,
+                isCancelled: { Task.isCancelled }
+            )
+            guard !Task.isCancelled else { return }
+            await MainActor.run { [weak self] in
+                guard let self, self.active == .windowPicker, self.pickerGeneration == gen else { return }
+                self.pickerFilterTask = nil
+                guard let updated = WindowSwitcher.reconcileFilteredEntries(
+                    currentEntries: self.pickerEntries,
+                    currentIndex: self.pickerIndex,
+                    userNavigated: self.pickerUserNavigated,
+                    filteredMRUOrder: filtered
+                ) else { return }
+                self.pickerEntries = updated.entries
+                self.pickerIndex = updated.selected
+                let keptIDs = Set(updated.entries.map(\.window.windowID))
+                self.uiState.pickerThumbnails = self.uiState.pickerThumbnails.filter { keptIDs.contains($0.key) }
+                self.sync()
+            }
+        }
     }
 
     // MARK: 面板（持久 HostingView：视图树只建一次，之后全部走 sync() 状态驱动）

@@ -453,6 +453,7 @@ enum SelfTest {
                 W(pid: 1, windowID: 4063, title: "C"),
                 W(pid: 1, windowID: 2987, title: "C"),
                 W(pid: 1, windowID: 584, title: "A"),
+                W(pid: 1, windowID: 997, title: "B"),
                 W(pid: 1, windowID: 999, title: "zombie"),
                 W(pid: 1, windowID: 7001, title: "A"),
                 W(pid: 1, windowID: 8001, title: "A"),
@@ -461,6 +462,7 @@ enum SelfTest {
                 4063: .noSpace,
                 2987: .noSpace,
                 584: .noSpace,
+                997: .noSpace,
                 999: .noSpace,
                 7001: .otherSpace,
             ]
@@ -473,8 +475,8 @@ enum SelfTest {
                 hasWindowIDAPI: true,
                 hasSpaceAPI: true
             ).map(\.windowID)
-            expect(kept == [5271, 4063, 584, 7001, 8001],
-                   "同 Space 已关闭原生标签幽灵过滤且保留跨 Space/独立同名窗")
+            expect(kept == [5271, 4063, 2987, 584, 7001, 8001],
+                   "同 Space 无配额幽灵过滤且保守保留同名候选/跨 Space/独立窗")
             expect(WindowSwitcher.filterGroupWindows(
                 wins, axWindowIDs: [5271], tabbedWindows: [], onScreenIDs: [5271],
                 spacePlacements: placements, hasWindowIDAPI: true, hasSpaceAPI: true
@@ -515,7 +517,9 @@ enum SelfTest {
             allowed = false
             var invalidated = false
             _ = cache.capture([77], onImage: { _, _ in }, onInvalidate: { invalidated = true })
-            expect(invalidated && cache.images(for: [77]).isEmpty, "缩略图权限撤回同步触发失效回调并清空缓存")
+            expect(invalidated, "缩略图权限撤回同步触发失效回调")
+            allowed = true
+            expect(cache.images(for: [77]).isEmpty, "缩略图权限撤回在 capture 阶段已清空缓存")
         }
 
         // Presets-1. 所有预设的每个 KeyBinding 能被 JSONEncoder/Decoder 无损往返

@@ -1,24 +1,57 @@
 import AppKit
 import ApplicationServices
 import Combine
+import os
 import Testing
 @testable import MiRemote
 
 private actor AsyncLatch {
     private var released = false
-    private var waiters: [CheckedContinuation<Void, Never>] = []
+    private var waiters: [UUID: CheckedContinuation<Bool, Never>] = [:]
+    private var cancelledWaiters = Set<UUID>()
 
-    func wait() async {
-        if released { return }
-        await withCheckedContinuation { waiters.append($0) }
+    func wait(timeout: Duration = .seconds(5)) async -> Bool {
+        if released { return true }
+        let id = UUID()
+        let timeoutTask = Task {
+            try? await Task.sleep(for: timeout)
+            guard !Task.isCancelled else { return }
+            self.failWaiter(id: id)
+        }
+        let gotSignal = await withTaskCancellationHandler {
+            await withCheckedContinuation { continuation in
+                if released {
+                    continuation.resume(returning: true)
+                    return
+                }
+                if cancelledWaiters.remove(id) != nil {
+                    continuation.resume(returning: false)
+                    return
+                }
+                waiters[id] = continuation
+            }
+        } onCancel: {
+            Task { await self.failWaiter(id: id) }
+        }
+        timeoutTask.cancel()
+        return gotSignal
+    }
+
+    private func failWaiter(id: UUID) {
+        if let continuation = waiters.removeValue(forKey: id) {
+            continuation.resume(returning: false)
+        } else if !released {
+            cancelledWaiters.insert(id)
+        }
     }
 
     func release() {
         guard !released else { return }
         released = true
-        let list = waiters
+        cancelledWaiters.removeAll()
+        let list = waiters.values
         waiters.removeAll()
-        for waiter in list { waiter.resume() }
+        for waiter in list { waiter.resume(returning: true) }
     }
 }
 
@@ -65,6 +98,36 @@ private enum FakeSpaces {
     }
     static let copySpacesNone: SkyLightSpaces.CopySpacesForWindowsFn = { _, _, _ in
         Unmanaged.passRetained([] as CFArray)
+    }
+    static let recheckTracker = OSAllocatedUnfairLock<[CGWindowID: Int]>(initialState: [:])
+    static let copySpacesOtherRecheckHit: SkyLightSpaces.CopySpacesForWindowsFn = { _, mask, query in
+        guard let ids = query as? [NSNumber], let rawID = ids.first?.uint32Value else {
+            return Unmanaged.passRetained([] as CFArray)
+        }
+        if mask == SkyLightSpaces.otherSpacesMask {
+            let callIndex = recheckTracker.withLock { counts in
+                let next = (counts[rawID] ?? 0) + 1
+                counts[rawID] = next
+                return next
+            }
+            let arr: CFArray = callIndex >= 2 ? ([NSNumber(value: 30)] as CFArray) : ([] as CFArray)
+            return Unmanaged.passRetained(arr)
+        }
+        return Unmanaged.passRetained([] as CFArray)
+    }
+    static let copySpacesOtherRecheckNil: SkyLightSpaces.CopySpacesForWindowsFn = { _, mask, query in
+        guard let ids = query as? [NSNumber], let rawID = ids.first?.uint32Value else {
+            return nil
+        }
+        if mask == SkyLightSpaces.otherSpacesMask {
+            let callIndex = recheckTracker.withLock { counts in
+                let next = (counts[rawID] ?? 0) + 1
+                counts[rawID] = next
+                return next
+            }
+            if callIndex >= 2 { return nil }
+        }
+        return Unmanaged.passRetained([] as CFArray)
     }
 }
 
@@ -169,16 +232,110 @@ struct WindowSwitcherTests {
             of: 10,
             symbols: .init(mainConnection: FakeSpaces.mainConnValid, copySpacesForWindows: FakeSpaces.copySpacesNone)
         ) == .noSpace)
+
+        defer {
+            FakeSpaces.recheckTracker.withLock {
+                $0.removeValue(forKey: 101)
+                $0.removeValue(forKey: 102)
+            }
+        }
+        // 两次查询间隙窗口被切到其他非活跃 Space：复查 otherSpacesMask 命中返回 .otherSpace
+        #expect(SkyLightSpaces.placement(
+            of: 101,
+            symbols: .init(mainConnection: FakeSpaces.mainConnValid, copySpacesForWindows: FakeSpaces.copySpacesOtherRecheckHit)
+        ) == .otherSpace)
+        // 复查 otherSpacesMask 返回 nil 时降级返回 nil
+        #expect(SkyLightSpaces.placement(
+            of: 102,
+            symbols: .init(mainConnection: FakeSpaces.mainConnValid, copySpacesForWindows: FakeSpaces.copySpacesOtherRecheckNil)
+        ) == nil)
+    }
+
+    @Test func collectTabButtonsReportsFailureAndSnapshotDegradesToNil() {
+        final class MockNode {
+            let role: String?
+            let subrole: String?
+            let title: String?
+            let children: [MockNode]
+            init(role: String? = nil, subrole: String? = nil, title: String? = nil, children: [MockNode] = []) {
+                self.role = role
+                self.subrole = subrole
+                self.title = title
+                self.children = children
+            }
+        }
+
+        let failingTab = MockNode(subrole: "AXTabButton", title: nil)
+        let activeTab = MockNode(subrole: "AXTabButton", title: "B")
+        let incompleteGroup = MockNode(role: "AXTabGroup", children: [activeTab, failingTab])
+        let incompleteRoot = MockNode(role: "AXWindow", children: [incompleteGroup])
+
+        var partialOut: [(MockNode, String)] = []
+        let okIncomplete = WindowSwitcher.collectTabButtons(
+            incompleteRoot,
+            children: \.children,
+            role: \.role,
+            subrole: \.subrole,
+            title: \.title,
+            into: &partialOut
+        )
+        #expect(!okIncomplete)
+        #expect(partialOut.map(\.1) == ["B"])
+
+        let failedSnapshot = WindowSwitcher.buildAXWindowSnapshot(
+            windows: [incompleteRoot],
+            windowID: { _ in 10 },
+            collectTabTitles: { root in
+                var out: [(MockNode, String)] = []
+                guard WindowSwitcher.collectTabButtons(
+                    root,
+                    children: \.children,
+                    role: \.role,
+                    subrole: \.subrole,
+                    title: \.title,
+                    into: &out
+                ) else { return nil }
+                return out.map(\.1)
+            }
+        )
+        #expect(failedSnapshot == nil)
+
+        let completeGroup = MockNode(role: "AXTabGroup", children: [
+            MockNode(subrole: "AXTabButton", title: "B"),
+            MockNode(subrole: "AXTabButton", title: "C"),
+        ])
+        let completeRoot = MockNode(role: "AXWindow", children: [completeGroup])
+        let completeSnapshot = WindowSwitcher.buildAXWindowSnapshot(
+            windows: [completeRoot],
+            windowID: { _ in 10 },
+            collectTabTitles: { root in
+                var out: [(MockNode, String)] = []
+                guard WindowSwitcher.collectTabButtons(
+                    root,
+                    children: \.children,
+                    role: \.role,
+                    subrole: \.subrole,
+                    title: \.title,
+                    into: &out
+                ) else { return nil }
+                return out.map(\.1)
+            }
+        )
+        #expect(completeSnapshot?.windowIDs == [10])
+        #expect(completeSnapshot?.tabbedWindows == [
+            WindowSwitcher.TabbedAXWindow(windowID: 10, tabTitles: ["B", "C"]),
+        ])
     }
 
     @Test func spaceAwareGhostFilterDropsSameSpaceClosedTabsWhileKeepingLiveTabsAndOtherSpaceWindows() {
         let tabbed = WindowSwitcher.TabbedAXWindow(windowID: 5271, tabTitles: ["A", "B", "C"])
-        // 输入已按 MRU 排好：4063（活标签 C）排在 2987（已关闭幽灵 C）之前
+        // 同名候选（4063 与 2987 同名 "C"）超出剩余配额时保守全部保留；仅无剩余配额（"B"、"zombie"、"stale"）被过滤
         let wins = [
             Win(pid: 1, windowID: 5271, title: "B"),
             Win(pid: 1, windowID: 4063, title: "C"),
             Win(pid: 1, windowID: 2987, title: "C"),
             Win(pid: 1, windowID: 584, title: "A"),
+            Win(pid: 1, windowID: 997, title: "B"),
             Win(pid: 1, windowID: 999, title: "zombie"),
             Win(pid: 1, windowID: 998, title: "stale"),
             Win(pid: 1, windowID: 7001, title: "OtherWork"),
@@ -188,6 +345,7 @@ struct WindowSwitcherTests {
             4063: .noSpace,
             2987: .noSpace,
             584: .noSpace,
+            997: .noSpace,
             999: .noSpace,
             998: .currentSpaceOnly,
             7001: .otherSpace,
@@ -202,9 +360,9 @@ struct WindowSwitcherTests {
             hasWindowIDAPI: true,
             hasSpaceAPI: true
         )
-        #expect(kept.map(\.windowID) == [5271, 4063, 584, 7001, 7002])
+        #expect(kept.map(\.windowID) == [5271, 4063, 2987, 584, 7001, 7002])
 
-        // 验证 MRU 顺序偏好：当另一条同名标签先于旧幽灵出现时，保留排序靠前的 ID
+        // 即使旧幽灵 2987 按 MRU 排在活标签 4063 之前，也绝不误删活标签 4063
         let reversedDuplicateOrder = [
             Win(pid: 1, windowID: 5271, title: "B"),
             Win(pid: 1, windowID: 2987, title: "C"),
@@ -219,7 +377,7 @@ struct WindowSwitcherTests {
             hasWindowIDAPI: true,
             hasSpaceAPI: true
         )
-        #expect(keptReversed.map(\.windowID) == [5271, 2987])
+        #expect(keptReversed.map(\.windowID) == [5271, 2987, 4063])
     }
 
     @Test func spaceAwareGhostFilterPreservesNonTabbedStandaloneHiddenAndDegradedCases() {
@@ -295,6 +453,118 @@ struct WindowSwitcherTests {
         }
     }
 
+    @Test func dropGhostsSkipsUnnecessaryAppsRespectsBudgetAndReconcilesSelection() {
+        let wins = [
+            // pid 100: 全部在屏 → 跳过 Space 和 AX 查询
+            Win(pid: 100, windowID: 1001, title: "On1"),
+            Win(pid: 100, windowID: 1002, title: "On2"),
+            // pid 101: 单窗 → 跳过
+            Win(pid: 101, windowID: 1011, title: "Solo"),
+            // pid 102: 仅无标题离线窗 → 跳过
+            Win(pid: 102, windowID: 1021, title: "Active"),
+            Win(pid: 102, windowID: 1022, title: ""),
+            // pid 103: 隐藏 App → 跳过
+            Win(pid: 103, windowID: 1031, title: "HiddenA"),
+            Win(pid: 103, windowID: 1032, title: "HiddenB"),
+            // pid 104: 全部离线有标题窗均在 otherSpace → 跳过 AX 查询
+            Win(pid: 104, windowID: 1041, title: "Space1"),
+            Win(pid: 104, windowID: 1042, title: "Space2"),
+            // pid 105: 存在 .noSpace 候选 → 查询 AX 并过滤幽灵 1052，之后耗尽预算
+            Win(pid: 105, windowID: 1051, title: "Main"),
+            Win(pid: 105, windowID: 1052, title: "Closed"),
+            // pid 106: 预算耗尽后不得再发 AX，保守全部保留
+            Win(pid: 106, windowID: 1061, title: "LateMain"),
+            Win(pid: 106, windowID: 1062, title: "LateGhost"),
+        ]
+        let onScreen: Set<CGWindowID> = [1001, 1002, 1021, 1031, 1041, 1051, 1061]
+        let hiddenPIDs: Set<pid_t> = [103]
+
+        #expect(WindowSwitcher.hasGhostFilterCandidates(wins, onScreenIDs: onScreen, hiddenPIDs: hiddenPIDs))
+        #expect(!WindowSwitcher.hasGhostFilterCandidates(
+            wins.filter { $0.pid == 100 || $0.pid == 101 || $0.pid == 102 || $0.pid == 103 },
+            onScreenIDs: onScreen,
+            hiddenPIDs: hiddenPIDs
+        ))
+
+        var spaceQueriedIDs: [CGWindowID] = []
+        var axQueriedPIDs: [pid_t] = []
+        var clock: TimeInterval = 100.0
+
+        let kept = WindowSwitcher.dropGhosts(
+            wins,
+            onScreenIDs: onScreen,
+            hiddenPIDs: hiddenPIDs,
+            budget: 0.15,
+            now: { clock },
+            hasWindowIDAPI: true,
+            hasSpaceAPI: true,
+            placementProvider: { wid in
+                spaceQueriedIDs.append(wid)
+                return wid == 1042 ? .otherSpace : .noSpace
+            },
+            axSnapshotProvider: { pid, remaining in
+                axQueriedPIDs.append(pid)
+                #expect(remaining > 0 && remaining <= 0.15)
+                clock += 0.20
+                return (
+                    windowIDs: [1051],
+                    tabbedWindows: [WindowSwitcher.TabbedAXWindow(windowID: 1051, tabTitles: ["Main"])]
+                )
+            }
+        )
+
+        #expect(spaceQueriedIDs == [1042, 1052])
+        #expect(axQueriedPIDs == [105])
+        #expect(!kept.contains(where: { $0.windowID == 1052 }))
+        #expect(kept.map(\.windowID) == [1001, 1002, 1011, 1021, 1022, 1031, 1032, 1041, 1042, 1051, 1061, 1062])
+
+        let entries = [
+            WindowSwitcher.PickerEntry(window: Win(pid: 105, windowID: 1051, title: "Main"), appName: "App", bundleID: nil),
+            WindowSwitcher.PickerEntry(window: Win(pid: 105, windowID: 1052, title: "Closed"), appName: "App", bundleID: nil),
+            WindowSwitcher.PickerEntry(window: Win(pid: 106, windowID: 1061, title: "LateMain"), appName: "Late", bundleID: nil),
+        ]
+        #expect(WindowSwitcher.reconcileFilteredEntries(
+            currentEntries: entries,
+            currentIndex: 0,
+            userNavigated: false,
+            filteredMRUOrder: entries.map(\.window)
+        ) == nil)
+
+        let preserved = WindowSwitcher.reconcileFilteredEntries(
+            currentEntries: entries,
+            currentIndex: 2,
+            userNavigated: true,
+            filteredMRUOrder: [entries[0].window, entries[2].window]
+        )
+        #expect(preserved?.entries.map(\.window.windowID) == [1051, 1061])
+        #expect(preserved?.selected == 1)
+
+        let clamped = WindowSwitcher.reconcileFilteredEntries(
+            currentEntries: entries,
+            currentIndex: 1,
+            userNavigated: true,
+            filteredMRUOrder: [entries[0].window, entries[2].window]
+        )
+        #expect(clamped?.selected == 1)
+
+        let autoDefault = WindowSwitcher.reconcileFilteredEntries(
+            currentEntries: entries,
+            currentIndex: 1,
+            userNavigated: false,
+            filteredMRUOrder: [entries[0].window, entries[2].window]
+        )
+        #expect(autoDefault?.selected == 1)
+    }
+
+    @Test func asyncLatchWaitTimesOutWhenNotReleased() async {
+        let latch = AsyncLatch()
+        let timedOut = await latch.wait(timeout: .milliseconds(20))
+        #expect(!timedOut)
+        await latch.release()
+        let signalled = await latch.wait(timeout: .milliseconds(20))
+        #expect(signalled)
+    }
+
     @Test func activationGenerationAndMRUProviderLifecycle() {
         let g1 = WindowSwitcher.beginActivationGeneration()
         #expect(WindowSwitcher.isCurrentActivationGeneration(g1))
@@ -355,6 +625,7 @@ struct WindowSwitcherTests {
         )
         #expect(task == nil)
         #expect(invalidated)
+        allowed = true
         #expect(cache.images(for: [99]).isEmpty)
     }
 
@@ -394,7 +665,7 @@ struct WindowSwitcherTests {
                     [
                         WindowThumbnailCache.CaptureWindow(id: 10) { makeTestCGImage(width: 3, height: 3) },
                         WindowThumbnailCache.CaptureWindow(id: 11) {
-                            await gate.wait()
+                            _ = await gate.wait()
                             return nil
                         },
                     ]
@@ -414,15 +685,22 @@ struct WindowSwitcherTests {
             defer { cancellable.cancel() }
 
             let task = controller.reload(ids: [10, 11], into: state)
-            await publishedFirst.wait()
-            #expect(state.pickerThumbnails[10]?.size == NSSize(width: 3, height: 3))
+            let didPublishFirst = await publishedFirst.wait()
+            #expect(didPublishFirst)
+            if !didPublishFirst {
+                await gate.release()
+                await task?.value
+            } else {
+                #expect(state.pickerThumbnails[10]?.size == NSSize(width: 3, height: 3))
 
-            allowed = false
-            await gate.release()
-            await task?.value
+                allowed = false
+                await gate.release()
+                await task?.value
 
-            #expect(state.pickerThumbnails.isEmpty)
-            #expect(cache.images(for: [10, 11]).isEmpty)
+                #expect(state.pickerThumbnails.isEmpty)
+                allowed = true
+                #expect(cache.images(for: [10, 11]).isEmpty)
+            }
         }
 
         // 子场景 B：权限在途被撤回，后续窗口即使带回有效图也不再重新发布
@@ -436,7 +714,7 @@ struct WindowSwitcherTests {
                     [
                         WindowThumbnailCache.CaptureWindow(id: 20) { makeTestCGImage(width: 3, height: 3) },
                         WindowThumbnailCache.CaptureWindow(id: 21) {
-                            await gate.wait()
+                            _ = await gate.wait()
                             return makeTestCGImage(width: 4, height: 4)
                         },
                     ]
@@ -448,22 +726,33 @@ struct WindowSwitcherTests {
 
             let controller = PickerThumbnailController(cache: cache)
             let state = OverlayUIState()
+            var publishedNewWindow21 = false
             let cancellable = state.$pickerThumbnails.sink { dict in
                 if let img = dict[20], img !== staleOld {
                     Task { await publishedFirst.release() }
+                }
+                if let img = dict[21], img !== staleOld {
+                    publishedNewWindow21 = true
                 }
             }
             defer { cancellable.cancel() }
 
             let task = controller.reload(ids: [20, 21], into: state)
-            await publishedFirst.wait()
+            let didPublishFirst = await publishedFirst.wait()
+            #expect(didPublishFirst)
+            if !didPublishFirst {
+                await gate.release()
+                await task?.value
+            } else {
+                allowed = false
+                await gate.release()
+                await task?.value
 
-            allowed = false
-            await gate.release()
-            await task?.value
-
-            #expect(state.pickerThumbnails.isEmpty)
-            #expect(cache.images(for: [20, 21]).isEmpty)
+                #expect(!publishedNewWindow21)
+                #expect(state.pickerThumbnails.isEmpty)
+                allowed = true
+                #expect(cache.images(for: [20, 21]).isEmpty)
+            }
         }
     }
 
@@ -505,7 +794,7 @@ struct WindowSwitcherTests {
                     let r = await rounds.nextRound()
                     if r == 1 {
                         await rounds.firstEntered.release()
-                        await rounds.releaseFirst.wait()
+                        _ = await rounds.releaseFirst.wait()
                         throw NSError(domain: "test", code: 2)
                     }
                     return [WindowThumbnailCache.CaptureWindow(id: 20) { makeTestCGImage(width: 5, height: 5) }]
@@ -515,18 +804,23 @@ struct WindowSwitcherTests {
             let state = OverlayUIState()
 
             let task1 = controller.reload(ids: [10], into: state)
-            await rounds.firstEntered.wait()
+            let enteredFirst = await rounds.firstEntered.wait()
+            #expect(enteredFirst)
+            if !enteredFirst {
+                await rounds.releaseFirst.release()
+                await task1?.value
+            } else {
+                let task2 = controller.reload(ids: [20], into: state)
+                await task2?.value
+                #expect(state.pickerThumbnails[20]?.size == NSSize(width: 5, height: 5))
 
-            let task2 = controller.reload(ids: [20], into: state)
-            await task2?.value
-            #expect(state.pickerThumbnails[20]?.size == NSSize(width: 5, height: 5))
+                await rounds.releaseFirst.release()
+                await task1?.value
 
-            await rounds.releaseFirst.release()
-            await task1?.value
-
-            #expect(state.pickerThumbnails[20]?.size == NSSize(width: 5, height: 5))
-            #expect(state.pickerThumbnails[10] == nil)
-            #expect(cache.images(for: [20])[20] != nil)
+                #expect(state.pickerThumbnails[20]?.size == NSSize(width: 5, height: 5))
+                #expect(state.pickerThumbnails[10] == nil)
+                #expect(cache.images(for: [20])[20] != nil)
+            }
         }
 
         // 子场景 B：旧轮次迟到成图不得写入新轮次，且 deactivate() 后不得再更新 UI
@@ -539,7 +833,7 @@ struct WindowSwitcherTests {
                     if r == 1 {
                         return [WindowThumbnailCache.CaptureWindow(id: 30) {
                             await rounds.firstEntered.release()
-                            await rounds.releaseFirst.wait()
+                            _ = await rounds.releaseFirst.wait()
                             return makeTestCGImage(width: 7, height: 7)
                         }]
                     }
@@ -552,17 +846,22 @@ struct WindowSwitcherTests {
             let state = OverlayUIState()
 
             let task1 = controller.reload(ids: [30], into: state)
-            await rounds.firstEntered.wait()
+            let enteredFirst = await rounds.firstEntered.wait()
+            #expect(enteredFirst)
+            if !enteredFirst {
+                await rounds.releaseFirst.release()
+                await task1?.value
+            } else {
+                let task2 = controller.reload(ids: [40], into: state)
+                await task2?.value
+                #expect(state.pickerThumbnails[40]?.size == NSSize(width: 8, height: 8))
 
-            let task2 = controller.reload(ids: [40], into: state)
-            await task2?.value
-            #expect(state.pickerThumbnails[40]?.size == NSSize(width: 8, height: 8))
-
-            await rounds.releaseFirst.release()
-            await task1?.value
-            #expect(state.pickerThumbnails[30] == nil)
-            #expect(cache.images(for: [30]).isEmpty)
-            #expect(state.pickerThumbnails[40]?.size == NSSize(width: 8, height: 8))
+                await rounds.releaseFirst.release()
+                await task1?.value
+                #expect(state.pickerThumbnails[30] == nil)
+                #expect(cache.images(for: [30]).isEmpty)
+                #expect(state.pickerThumbnails[40]?.size == NSSize(width: 8, height: 8))
+            }
 
             // 再测 deactivate() 后即使异步结果完成也不写入 UI
             let deactivateLatch = AsyncLatch()
@@ -572,7 +871,7 @@ struct WindowSwitcherTests {
                 loadWindows: { _ in
                     [WindowThumbnailCache.CaptureWindow(id: 50) {
                         await enteredLatch.release()
-                        await deactivateLatch.wait()
+                        _ = await deactivateLatch.wait()
                         return makeTestCGImage(width: 9, height: 9)
                     }]
                 }
@@ -580,12 +879,18 @@ struct WindowSwitcherTests {
             let controller2 = PickerThumbnailController(cache: cache2)
             let state2 = OverlayUIState()
             let task3 = controller2.reload(ids: [50], into: state2)
-            await enteredLatch.wait()
-            controller2.deactivate()
-            await deactivateLatch.release()
-            await task3?.value
-            #expect(state2.pickerThumbnails.isEmpty)
-            #expect(cache2.images(for: [50]).isEmpty)
+            let enteredDeactivate = await enteredLatch.wait()
+            #expect(enteredDeactivate)
+            if !enteredDeactivate {
+                await deactivateLatch.release()
+                await task3?.value
+            } else {
+                controller2.deactivate()
+                await deactivateLatch.release()
+                await task3?.value
+                #expect(state2.pickerThumbnails.isEmpty)
+                #expect(cache2.images(for: [50]).isEmpty)
+            }
         }
     }
 
