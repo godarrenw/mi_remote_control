@@ -91,6 +91,13 @@ enum Action: Codable, Equatable {
     case overlay(String)
     case none
 
+    var canRunAsOKGesture: Bool {
+        switch self {
+        case .voice, .layerMomentary, .none: return false
+        default: return true
+        }
+    }
+
     private enum K: String, CodingKey { case type, key, mods, value, scope, dir, index, steps }
     init(from d: Decoder) throws {
         let c = try d.container(keyedBy: K.self)
@@ -186,7 +193,8 @@ struct KeyBinding: Codable {
     var tap: Action?
     var hold: Action?
     var double: Action?
-    var gesture: [String: Action]?    // "up"/"down"/"left"/"right"（仅 OK 键生效）
+    // 仅 OK 键生效。场景缺少方向时继承全局，显式 Action.none 禁用该方向的手势。
+    var gesture: [String: Action]?    // "up"/"down"/"left"/"right"
     var layers: [String: Action]?     // "1" → 层1 激活时的 tap 替代
 }
 

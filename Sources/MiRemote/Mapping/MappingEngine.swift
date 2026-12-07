@@ -363,8 +363,9 @@ final class MappingEngine: @unchecked Sendable {
         //    否则用户自然地“按稳 OK 再按方向”时，手势会被长按抢走。
         if isDirection(key), let dir = gestureDirection(key) {
             let okState = states[.ok] ?? KeyState()
+            // 禁用和旧配置中的不支持动作走普通按键路径。
             if okState.phase == .down,
-               let gestureAction = binding(for: .ok)?.gesture?[dir], gestureAction != .none {
+               let gestureAction = binding(for: .ok)?.gesture?[dir], gestureAction.canRunAsOKGesture {
                 // 抑制 ok：作废其 hold 定时器 + 标记松开不产出 tap。
                 var ok = okState
                 ok.seq &+= 1
@@ -839,18 +840,21 @@ extension MappingEngine {
             expect(d.layers == [1, 0], "E2 mode still exits cleanly")
         }
 
-        // 场景 E3：场景覆盖可禁用一个继承的手势，方向和 OK 保留原有按键语义。
+        // 场景 E3：禁用手势或遇到旧配置里的不支持动作时，方向和 OK 保留原有按键语义。
         do {
             let (e, r, _, c) = makeEngine()
             var config = makeTestConfig()
-            config.profiles["com.example"] = ["ok": KeyBinding(gesture: ["up": .none])]
-            e.setConfig(config)
-            e.setActiveProfile("com.example")
-            down(e, .ok); down(e, .up); up(e, .up); up(e, .ok)
-            c.advance(200)
-            expect(r.actions == [.keyStroke(key: "up_arrow", mods: []),
-                                 .keyStroke(key: "return", mods: [])],
-                   "E3 explicit none disables inherited gesture without swallowing keys")
+            for unavailable: Action in [.none, .voice, .layerMomentary(1)] {
+                config.profiles["com.example"] = ["ok": KeyBinding(gesture: ["up": unavailable])]
+                e.setConfig(config)
+                e.setActiveProfile("com.example")
+                r.actions.removeAll()
+                down(e, .ok); down(e, .up); up(e, .up); up(e, .ok)
+                c.advance(200)
+                expect(r.actions == [.keyStroke(key: "up_arrow", mods: []),
+                                     .keyStroke(key: "return", mods: [])],
+                       "E3 \(unavailable) suppresses the global gesture and preserves both key actions")
+            }
 
             r.actions.removeAll()
             e.setActiveProfile(nil)

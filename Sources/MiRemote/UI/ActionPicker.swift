@@ -135,11 +135,10 @@ struct ActionPicker: View {
     @State private var showMacro = false
 
     private var selectionLabel: String {
-        if isGesture, action == Action.none { return "已禁用" }
         if action == nil, let inheritedGesture {
-            return "继承全局 · \(ActionSummary.describe(inheritedGesture))"
+            return "继承全局 · \(ActionSummary.describeGesture(inheritedGesture))"
         }
-        return ActionSummary.describe(action)
+        return isGesture ? ActionSummary.describeGesture(action) : ActionSummary.describe(action)
     }
 
     var body: some View {
