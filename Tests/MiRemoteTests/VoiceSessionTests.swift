@@ -11,7 +11,7 @@ private final class VoiceSessionHarness: PCMSink {
     var context = appA
     var timeNs: UInt64 = 0
     var route = DefaultInputSelection()
-    var device: UInt32 = 1
+    var device: UInt32? = 1
     var inputChanges: [UInt32] = []
     var presses: [VoiceTriggerConfig] = []
     var releases: [Bool] = []
@@ -19,10 +19,15 @@ private final class VoiceSessionHarness: PCMSink {
     var shutdowns = 0
     var scheduled: [(DispatchTimeInterval, DispatchWorkItem)] = []
     var pcmStops = 0
+    var pcmWrites = 0
+    var pcmAborts = 0
+    var deferBegin = false
+    var pendingBegins: [(context: VoiceTriggerContext, currentProcess: () -> pid_t?, done: (Bool) -> Void)] = []
 
     func streamStarted(sampleRate: Double) {}
-    func write(_ samples: [Int16]) {}
+    func write(_ samples: [Int16]) { pcmWrites += 1 }
     func streamStopped() { pcmStops += 1 }
+    func streamAborted() { pcmAborts += 1 }
 
     func makeBridge(switchInput: Bool = true) -> VoiceBridgeApp {
         let voice = VoiceBridgeApp(
@@ -30,8 +35,19 @@ private final class VoiceSessionHarness: PCMSink {
             switchInput: switchInput, doubao: true, sinkOverride: self,
             io: VoiceBridgeApp.VoiceIO(
                 engageMic: { [unowned self] _ in route.engage(target: 2, current: device, set: setDevice) },
-                restoreMic: { [unowned self] in route.restore(current: device, set: setDevice) },
-                begin: { [unowned self] context, _ in presses.append(context.config) },
+                restoreMic: { [unowned self] in route.restore(current: device, set: setDevice) != .retryNeeded },
+                begin: { [unowned self] context, currentProcess, done in
+                    if deferBegin {
+                        pendingBegins.append((context, currentProcess, done))
+                        return
+                    }
+                    if context.config.mode == .tap && currentProcess() != context.processID {
+                        done(false)
+                        return
+                    }
+                    presses.append(context.config)
+                    done(true)
+                },
                 end: { [unowned self] in releases.append($0) },
                 cancel: { [unowned self] in cancellations += 1 },
                 shutdown: { [unowned self] in shutdowns += 1 }
@@ -41,6 +57,18 @@ private final class VoiceSessionHarness: PCMSink {
         )
         voice.resolveTriggerContext = { [unowned self] in context }
         return voice
+    }
+
+    func flushNextBegin(on voice: VoiceBridgeApp) {
+        guard !pendingBegins.isEmpty else { return }
+        let next = pendingBegins.removeFirst()
+        if next.context.config.mode == .tap && next.currentProcess() != next.context.processID {
+            next.done(false)
+        } else {
+            presses.append(next.context.config)
+            next.done(true)
+        }
+        voice.queue.sync {}
     }
 
     private func setDevice(_ value: UInt32) -> Bool {
@@ -186,11 +214,13 @@ struct VoiceSessionTests {
 
     @Test func tapDebouncePreservesLatch() {
         var tap = TapVoiceSession()
-        #expect(tap.press(appA, nowNs: 0) == .startTap(tapA))
+        #expect(tap.press(appA, nowNs: 0) == .startTap(tapA, token: 1))
+        #expect(tap.confirm(token: 1, emitted: true) == .started)
         #expect(tap.press(appA, nowNs: 249_000_000) == .ignored)
         #expect(tap.isOpen)
-        #expect(tap.press(appA, nowNs: 250_000_000) == .stopTap(tapA))
+        #expect(tap.press(appA, nowNs: 250_000_000) == .stopTap(tapA, token: 2))
         #expect(tap.press(appA, nowNs: 300_000_000) == .ignored)
+        #expect(tap.confirm(token: 2, emitted: true) == .stopped)
         #expect(!tap.isOpen)
     }
 
@@ -203,5 +233,195 @@ struct VoiceSessionTests {
         harness.run(.milliseconds(1_200), on: voice)
         #expect(harness.inputChanges.isEmpty)
         #expect(harness.device == 2)
+    }
+
+    @Test func defaultInputReadFailureRetainsRecordAndRetries() {
+        let harness = VoiceSessionHarness()
+        let voice = harness.makeBridge()
+        harness.press(voice)
+        harness.device = nil
+        harness.press(voice)
+        harness.run(.milliseconds(1_200), on: voice)
+        #expect(harness.inputChanges == [2])
+        #expect(harness.scheduled.contains { $0.0 == VoiceBridgeApp.micRestoreRetryDelay })
+
+        harness.device = 2
+        harness.run(VoiceBridgeApp.micRestoreRetryDelay, on: voice)
+        #expect(harness.inputChanges == [2, 1])
+        #expect(harness.device == 1)
+    }
+
+    @Test func defaultInputRetryPreservesUserSwitch() {
+        let harness = VoiceSessionHarness()
+        let voice = harness.makeBridge()
+        harness.press(voice)
+        harness.device = nil
+        harness.press(voice)
+        harness.run(.milliseconds(1_200), on: voice)
+        harness.device = 3
+        harness.run(VoiceBridgeApp.micRestoreRetryDelay, on: voice)
+        #expect(harness.inputChanges == [2])
+        #expect(harness.device == 3)
+        #expect(!harness.scheduled.contains { $0.0 == VoiceBridgeApp.micRestoreRetryDelay })
+    }
+
+    @Test func defaultInputRetryIsBoundedAndShutdownStillRetries() {
+        let harness = VoiceSessionHarness()
+        let voice = harness.makeBridge()
+        harness.press(voice)
+        harness.device = nil
+        harness.press(voice)
+        harness.run(.milliseconds(1_200), on: voice)
+        for _ in 0..<VoiceBridgeApp.micRestoreMaxRetries {
+            #expect(harness.scheduled.contains { $0.0 == VoiceBridgeApp.micRestoreRetryDelay })
+            harness.run(VoiceBridgeApp.micRestoreRetryDelay, on: voice)
+        }
+        #expect(!harness.scheduled.contains { $0.0 == VoiceBridgeApp.micRestoreRetryDelay })
+
+        harness.device = 2
+        voice.forceEndSessionIfActive()
+        #expect(harness.inputChanges == [2, 1])
+        #expect(harness.device == 1)
+    }
+
+    @Test func micRestoreDelayStartsAfterStopShortcutEmits() {
+        let harness = VoiceSessionHarness()
+        let voice = harness.makeBridge()
+        harness.press(voice)
+
+        harness.deferBegin = true
+        harness.press(voice)
+        #expect(!harness.scheduled.contains { $0.0 == .milliseconds(1_200) })
+
+        harness.flushNextBegin(on: voice)
+        #expect(harness.scheduled.contains { $0.0 == .milliseconds(1_200) })
+        #expect(harness.device == 2)
+        harness.run(.milliseconds(1_200), on: voice)
+        #expect(harness.inputChanges == [2, 1])
+    }
+
+    @Test func modeSwitchWhileHeldAbortsTapAudioStreamAndUnblocksNextPress() {
+        let harness = VoiceSessionHarness()
+        let voice = harness.makeBridge()
+        harness.press(voice, release: false)
+        #expect(harness.pcmWrites == 1)
+
+        voice.configureVoiceMode(routeRemoteAudio: false, switchInput: false, doubao: true)
+        #expect(harness.pcmAborts == 1)
+        #expect(harness.inputChanges == [2, 1])
+
+        voice.queue.sync { voice.atvvAudioFrame(.init([0]), sync: nil) }
+        #expect(harness.pcmWrites == 1)
+
+        harness.press(voice)
+        #expect(harness.presses == [tapA, tapA])
+    }
+
+    @Test func modeSwitchWhileHeldInHoldModeAbortsAudioButStillReleasesKey() {
+        let harness = VoiceSessionHarness()
+        let voice = harness.makeBridge()
+        let holdConfig = VoiceTriggerConfig(keyName: "f13", mode: .hold, imeBundlePrefix: nil)
+        harness.context = VoiceTriggerContext(processID: appA.processID, config: holdConfig)
+
+        harness.press(voice, release: false)
+        #expect(harness.pcmWrites == 1)
+        voice.configureVoiceMode(routeRemoteAudio: false, switchInput: false, doubao: true)
+        #expect(harness.pcmAborts == 1)
+        #expect(harness.inputChanges == [2, 1])
+
+        voice.queue.sync {
+            voice.atvvAudioFrame(.init([0]), sync: nil)
+            voice.atvvVoiceStopped()
+        }
+        #expect(harness.pcmWrites == 1)
+        #expect(harness.pcmStops == 0)
+        #expect(harness.releases == [false])
+    }
+
+    @Test func missedStopOnSecondTapAutoClosesSessionForNextPress() {
+        let harness = VoiceSessionHarness()
+        let voice = harness.makeBridge()
+        harness.press(voice)
+        harness.press(voice, release: false)
+        #expect(harness.scheduled.contains { $0.0 == VoiceBridgeApp.stopTailTimeout })
+
+        harness.run(VoiceBridgeApp.stopTailTimeout, on: voice)
+        #expect(harness.pcmAborts == 1)
+
+        harness.press(voice)
+        #expect(harness.presses == [tapA, tapA, tapA])
+    }
+
+    @Test func normalStopCancelsTailTimeoutAndDoesNotAffectNextSession() {
+        let harness = VoiceSessionHarness()
+        let voice = harness.makeBridge()
+        harness.press(voice)
+        harness.press(voice)
+        harness.press(voice, release: false)
+
+        harness.run(VoiceBridgeApp.stopTailTimeout, on: voice)
+        #expect(harness.pcmAborts == 0)
+        #expect(harness.presses == [tapA, tapA, tapA])
+    }
+
+    @Test func rejectedTapStartRollsBackLatchAndRestoresMic() {
+        let harness = VoiceSessionHarness()
+        let voice = harness.makeBridge()
+        harness.deferBegin = true
+
+        harness.press(voice)
+        harness.context = appB
+        harness.flushNextBegin(on: voice)
+
+        #expect(harness.presses.isEmpty)
+        #expect(harness.device == 1)
+        #expect(!harness.scheduled.contains { $0.0 == .seconds(TapVoiceSession.timeoutSeconds) })
+
+        harness.deferBegin = false
+        harness.context = appA
+        harness.press(voice)
+        #expect(harness.presses == [tapA])
+        #expect(harness.device == 2)
+    }
+
+    @Test func rejectedTapStopPreservesOpenerTimeoutAndMic() {
+        let harness = VoiceSessionHarness()
+        let voice = harness.makeBridge()
+        harness.press(voice)
+
+        harness.deferBegin = true
+        harness.press(voice)
+        harness.context = appB
+        harness.flushNextBegin(on: voice)
+
+        #expect(harness.presses == [tapA])
+        #expect(harness.device == 2)
+        #expect(!harness.scheduled.contains { $0.0 == .milliseconds(1_200) })
+        #expect(harness.scheduled.contains { $0.0 == .seconds(TapVoiceSession.timeoutSeconds) })
+
+        harness.deferBegin = false
+        harness.context = VoiceTriggerContext(processID: appA.processID, config: tapB)
+        harness.press(voice)
+        harness.run(.milliseconds(1_200), on: voice)
+        #expect(harness.presses == [tapA, tapA])
+        #expect(harness.inputChanges == [2, 1])
+    }
+
+    @Test func staleBeginCompletionAfterCleanupIsIgnored() {
+        let harness = VoiceSessionHarness()
+        let voice = harness.makeBridge()
+        harness.deferBegin = true
+
+        harness.press(voice)
+        voice.queue.sync { voice.atvvDisconnected(error: nil) }
+        harness.flushNextBegin(on: voice)
+
+        #expect(harness.releases.isEmpty)
+        #expect(!harness.scheduled.contains { $0.0 == .seconds(TapVoiceSession.timeoutSeconds) })
+
+        harness.deferBegin = false
+        harness.context = appB
+        harness.press(voice)
+        #expect(harness.presses == [tapA, tapB])
     }
 }

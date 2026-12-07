@@ -1233,8 +1233,8 @@ enum SelfTest {
                 switchInput: true, doubao: true, sinkOverride: RecordingPCMSink(),
                 io: VoiceBridgeApp.VoiceIO(
                     engageMic: { _ in inputSwitches += 1; return true },
-                    restoreMic: { inputRestores += 1 },
-                    begin: { context, _ in keys.append(context.config) }, end: { releases.append($0) },
+                    restoreMic: { inputRestores += 1; return true },
+                    begin: { context, _, done in keys.append(context.config); done(true) }, end: { releases.append($0) },
                     cancel: {}, shutdown: {}
                 ),
                 schedule: { work.append(($0, $1)) },
@@ -1268,6 +1268,14 @@ enum SelfTest {
             var restored = false
             selection.restore(current: 3) { _ in restored = true; return true }
             expect(switched && !restored, "手动改选默认输入后保留用户的选择")
+
+            var retrySelection = DefaultInputSelection()
+            _ = retrySelection.engage(target: 2, current: 1) { $0 == 2 }
+            let readFailed = retrySelection.restore(current: nil) { _ in true }
+            var restoredAfterRetry: UInt32?
+            let retried = retrySelection.restore(current: 2) { restoredAfterRetry = $0; return true }
+            expect(readFailed == .retryNeeded && retried == .restored && restoredAfterRetry == 1,
+                   "默认输入读取失败时保留待恢复记录并允许重试")
         }
 
         // CZ-5. 模式 B 的契约是「只触发、不碰音频」：即使收到遥控器音频帧，
@@ -1383,11 +1391,13 @@ enum SelfTest {
             let tapCfg = VoiceTriggerConfig(keyName: "fn", mode: .tap, imeBundlePrefix: "com.bytedance.inputmethod")
             let tapContext = VoiceTriggerContext(processID: 101, config: tapCfg)
             var tapSession = TapVoiceSession()
-            expect(tapSession.press(tapContext, nowNs: 0) == .startTap(tapCfg), "tap 首按开始录音")
+            expect(tapSession.press(tapContext, nowNs: 0) == .startTap(tapCfg, token: 1), "tap 首按开始录音")
+            expect(tapSession.confirm(token: 1, emitted: true) == .started, "tap 首按发键成功后锁存")
             expect(sm.begin(config: tapCfg).emission == .tap, "tap 首按发单击")
             expect(sm.end(keepTapOpen: tapSession.isOpen) == .none, "tap 首按松开不提前恢复输入法")
             expect(tapSession.press(tapContext, nowNs: 249_999_999) == .ignored, "tap 250ms 内第二次按下合并")
-            expect(tapSession.press(tapContext, nowNs: 250_000_000) == .stopTap(tapCfg), "tap 250ms 后允许次按结束")
+            expect(tapSession.press(tapContext, nowNs: 250_000_000) == .stopTap(tapCfg, token: 2), "tap 250ms 后允许次按结束")
+            expect(tapSession.confirm(token: 2, emitted: true) == .stopped, "tap 次按发键成功后解除锁存")
             expect(sm.begin(config: tapCfg).emission == .tap, "tap 次按发单击")
             expect(sm.end(keepTapOpen: tapSession.isOpen) == .restoreOnly, "tap 次按结束后才恢复输入法")
             expect(sm.begin(config: tapCfg).emission == .tap, "tap 可以重新按下")

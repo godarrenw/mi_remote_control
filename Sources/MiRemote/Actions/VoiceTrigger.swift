@@ -54,15 +54,15 @@ struct TapVoiceSession {
     private static let debounceNs: UInt64 = 250_000_000
 
     enum Press: Equatable {
-        case startTap(VoiceTriggerConfig)
-        case stopTap(VoiceTriggerConfig)
+        case startTap(VoiceTriggerConfig, token: UInt64)
+        case stopTap(VoiceTriggerConfig, token: UInt64)
         case other(VoiceTriggerConfig)
         case ignored
         case blockedByForeground
 
         var config: VoiceTriggerConfig? {
             switch self {
-            case .startTap(let config), .stopTap(let config), .other(let config): return config
+            case .startTap(let config, _), .stopTap(let config, _), .other(let config): return config
             case .ignored, .blockedByForeground: return nil
             }
         }
@@ -75,30 +75,88 @@ struct TapVoiceSession {
         }
     }
 
-    private var opener: VoiceTriggerContext?
-    private var lastTap: (context: VoiceTriggerContext, atNs: UInt64)?
+    enum Confirmation: Equatable {
+        case started
+        case startRejected
+        case stopped
+        case stopRejected
+        case stale
+    }
 
-    var isOpen: Bool { opener != nil }
+    private struct LastTap: Equatable {
+        let context: VoiceTriggerContext
+        let atNs: UInt64
+    }
+
+    private enum Phase: Equatable {
+        case idle
+        case starting(context: VoiceTriggerContext, token: UInt64, previousTap: LastTap?)
+        case open(context: VoiceTriggerContext)
+        case stopping(context: VoiceTriggerContext, token: UInt64, previousTap: LastTap?)
+    }
+
+    private var phase: Phase = .idle
+    private var lastTap: LastTap?
+    private var nextToken: UInt64 = 0
+
+    var isOpen: Bool { phase != .idle }
 
     mutating func press(_ current: VoiceTriggerContext, nowNs: UInt64) -> Press {
-        if let opener, current.processID != opener.processID { return .blockedByForeground }
-        let context = opener ?? current
-        guard context.config.mode == .tap else { return .other(context.config) }
-        if let lastTap, lastTap.context == context, nowNs &- lastTap.atNs < Self.debounceNs {
-            return .ignored
+        switch phase {
+        case .starting(let opener, _, _), .stopping(let opener, _, _):
+            return current.processID != opener.processID ? .blockedByForeground : .ignored
+        case .open(let opener):
+            if current.processID != opener.processID { return .blockedByForeground }
+            if let lastTap, lastTap.context == opener, nowNs &- lastTap.atNs < Self.debounceNs {
+                return .ignored
+            }
+            let previousTap = lastTap
+            lastTap = LastTap(context: opener, atNs: nowNs)
+            nextToken &+= 1
+            phase = .stopping(context: opener, token: nextToken, previousTap: previousTap)
+            return .stopTap(opener.config, token: nextToken)
+        case .idle:
+            guard current.config.mode == .tap else { return .other(current.config) }
+            if let lastTap, lastTap.context == current, nowNs &- lastTap.atNs < Self.debounceNs {
+                return .ignored
+            }
+            let previousTap = lastTap
+            lastTap = LastTap(context: current, atNs: nowNs)
+            nextToken &+= 1
+            phase = .starting(context: current, token: nextToken, previousTap: previousTap)
+            return .startTap(current.config, token: nextToken)
         }
-        lastTap = (context, nowNs)
-        if opener != nil {
-            opener = nil
-            return .stopTap(context.config)
+    }
+
+    /// 异步触发线程回传实际发键结果后再落定锁存，避免因切输入法期间切走 App 导致状态错位。
+    mutating func confirm(token: UInt64, emitted: Bool) -> Confirmation {
+        switch phase {
+        case .starting(let context, let expected, let previousTap) where expected == token:
+            if emitted {
+                phase = .open(context: context)
+                return .started
+            }
+            phase = .idle
+            lastTap = previousTap
+            return .startRejected
+        case .stopping(let context, let expected, let previousTap) where expected == token:
+            if emitted {
+                phase = .idle
+                return .stopped
+            }
+            phase = .open(context: context)
+            lastTap = previousTap
+            return .stopRejected
+        default:
+            return .stale
         }
-        opener = context
-        return .startTap(context.config)
     }
 
     mutating func reset() -> Bool {
         let wasOpen = isOpen
-        self = TapVoiceSession()
+        phase = .idle
+        lastTap = nil
+        // 不重置 nextToken，避免清理前的在途回调撞上新会话令牌。
         return wasOpen
     }
 }
@@ -154,7 +212,7 @@ struct VoiceTriggerStateMachine {
             return .scheduleHoldRelease
         case .tap:
             sessionConfig = nil
-            return keepTapOpen ? .none : .restoreOnly
+            return !keepTapOpen && config.imeBundlePrefix != nil ? .restoreOnly : .none
         case .double:
             sessionConfig = nil
             return .emitAndRestore(Action(config: config, emission: .tap))
@@ -227,7 +285,7 @@ enum VoiceTrigger {
     /// （否则旧恢复会在新会话中途切回旧输入法并清掉保存状态）。仅在 queue 上读写。
     private static var restoreGeneration = 0
 
-    private static func restoreIMEIfNeeded() {
+    private static func scheduleIMERestore() {
         guard savedInputSource != nil else { return }
         let gen = restoreGeneration
         queue.asyncAfter(deadline: .now() + 4.0) { // 等识别文本完全上屏再还原，过早切走会把语音条孤儿化
@@ -239,6 +297,11 @@ enum VoiceTrigger {
                 }
             }
         }
+    }
+
+    private static func restoreIMEIfNeeded(_ cfg: VoiceTriggerConfig) {
+        guard cfg.imeBundlePrefix != nil else { return }
+        scheduleIMERestore()
     }
 
     // MARK: - 按键合成
@@ -299,7 +362,9 @@ enum VoiceTrigger {
     private static let releaseDebounceMs = 250
 
     /// 遥控器语音键按下
-    static func begin(_ context: VoiceTriggerContext, currentProcess: @escaping () -> pid_t?) {
+    static func begin(_ context: VoiceTriggerContext,
+                      currentProcess: @escaping () -> pid_t?,
+                      completion: @escaping (Bool) -> Void = { _ in }) {
         queue.async {
             let cfg = context.config
             releaseWork?.cancel()
@@ -307,20 +372,30 @@ enum VoiceTrigger {
             let result = machine.begin(config: cfg)
             if let cleanup = result.cleanupBeforeStart {
                 emit(cleanup.emission, config: cleanup.config)
+                if cleanup.config.imeBundlePrefix != nil && cfg.imeBundlePrefix == nil {
+                    restoreIMEIfNeeded(cleanup.config)
+                }
             }
-            guard result.emission != .none else { return }
-            restoreGeneration &+= 1          // 仅在真正启动新动作时作废前一会话在途的 IME 延迟恢复
-            switchIMEIfNeeded(cfg)
+            guard result.emission != .none else {
+                completion(false)
+                return
+            }
+            if cfg.imeBundlePrefix != nil {
+                restoreGeneration &+= 1      // 仅在需要切输入法的新动作启动时作废前一会话在途的 IME 延迟恢复
+                switchIMEIfNeeded(cfg)
+            }
             // 输入法准备可能已等待一段时间，发全局单击前重新检查前台进程。
             if cfg.mode == .tap, currentProcess() != context.processID {
                 _ = machine.end(keepTapOpen: false)
-                restoreIMEIfNeeded()
+                restoreIMEIfNeeded(cfg)
+                completion(false)
                 return
             }
             emit(result.emission, config: cfg)
             if result.emission == .keyDown {
                 downAtNs = DispatchTime.now().uptimeNanoseconds
             }
+            completion(true)
         }
     }
 
@@ -335,15 +410,15 @@ enum VoiceTrigger {
                 let work = DispatchWorkItem {
                     guard let action = machine.completeHoldRelease() else { return }
                     emit(action.emission, config: action.config)
-                    restoreIMEIfNeeded()
+                    restoreIMEIfNeeded(action.config)
                 }
                 releaseWork = work
                 queue.asyncAfter(deadline: .now() + .milliseconds(wait), execute: work)
             case .emitAndRestore(let action):
                 emit(action.emission, config: action.config)
-                restoreIMEIfNeeded()
+                restoreIMEIfNeeded(action.config)
             case .restoreOnly:
-                restoreIMEIfNeeded()
+                scheduleIMERestore()
             case .none:
                 break
             }

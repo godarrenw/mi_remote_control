@@ -68,4 +68,40 @@ struct VoiceTriggerTests {
         #expect(machine.shutdown() == .init(config: holdCfg, emission: .keyUp))
         #expect(machine.shutdown() == nil)
     }
+
+    @Test func tapModeWithoutIMESkipsRestore() {
+        var machine = VoiceTriggerStateMachine()
+        #expect(machine.begin(config: tapCfg) == .init(cleanupBeforeStart: nil, emission: .tap))
+        #expect(machine.end(keepTapOpen: true) == .none)
+        #expect(machine.begin(config: tapCfg) == .init(cleanupBeforeStart: nil, emission: .tap))
+        #expect(machine.end(keepTapOpen: false) == .none)
+    }
+
+    @Test func tapVoiceSessionConfirmRollbackAndStaleTokens() {
+        var tap = TapVoiceSession()
+        let appA = VoiceTriggerContext(processID: 101, config: tapCfg)
+        let appB = VoiceTriggerContext(processID: 202, config: tapDoubaoCfg)
+
+        #expect(tap.press(appA, nowNs: 1_000_000_000) == .startTap(tapCfg, token: 1))
+        #expect(tap.isOpen)
+        #expect(tap.confirm(token: 1, emitted: false) == .startRejected)
+        #expect(!tap.isOpen)
+        #expect(tap.press(appA, nowNs: 1_050_000_000) == .startTap(tapCfg, token: 2))
+        #expect(tap.confirm(token: 2, emitted: true) == .started)
+        #expect(tap.isOpen)
+
+        #expect(tap.press(appA, nowNs: 2_000_000_000) == .stopTap(tapCfg, token: 3))
+        #expect(tap.confirm(token: 3, emitted: false) == .stopRejected)
+        #expect(tap.isOpen)
+        #expect(tap.press(appB, nowNs: 2_050_000_000) == .blockedByForeground)
+        #expect(tap.press(VoiceTriggerContext(processID: 101, config: tapDoubaoCfg), nowNs: 2_050_000_000)
+                == .stopTap(tapCfg, token: 4))
+
+        let wasOpen = tap.reset()
+        #expect(wasOpen)
+        #expect(!tap.isOpen)
+        #expect(tap.press(appB, nowNs: 3_000_000_000) == .startTap(tapDoubaoCfg, token: 5))
+        #expect(tap.confirm(token: 4, emitted: true) == .stale)
+        #expect(tap.confirm(token: 5, emitted: true) == .started)
+    }
 }

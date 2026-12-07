@@ -62,15 +62,23 @@ enum DefaultInput {
         }
     }
 
-    static func restore() {
+    @discardableResult
+    static func restore() -> Bool {
         stateLock.withLock {
-            selection.restore(current: currentDefault(), set: setDefault)
+            selection.restore(current: currentDefault(), set: setDefault) != .retryNeeded
         }
     }
 }
 
 /// 只归还 MiRemote 切换后仍在使用的输入设备，用户改选时放弃旧设备。
 struct DefaultInputSelection {
+    enum RestoreOutcome: Equatable {
+        case idle
+        case restored
+        case preservedUserSelection
+        case retryNeeded
+    }
+
     private var saved: (previous: AudioDeviceID, target: AudioDeviceID)?
 
     mutating func engage(target: AudioDeviceID, current: AudioDeviceID?,
@@ -83,8 +91,17 @@ struct DefaultInputSelection {
         return true
     }
 
-    mutating func restore(current: AudioDeviceID?, set: (AudioDeviceID) -> Bool) {
-        defer { saved = nil }
-        if let saved, current == saved.target { _ = set(saved.previous) }
+    @discardableResult
+    mutating func restore(current: AudioDeviceID?, set: (AudioDeviceID) -> Bool) -> RestoreOutcome {
+        guard let saved else { return .idle }
+        // 读取失败（nil）或切回失败时保留 saved，交由调用方按有界策略重试；仅确认用户改选才放弃旧设备。
+        guard let current else { return .retryNeeded }
+        guard current == saved.target else {
+            self.saved = nil
+            return .preservedUserSelection
+        }
+        guard set(saved.previous) else { return .retryNeeded }
+        self.saved = nil
+        return .restored
     }
 }
