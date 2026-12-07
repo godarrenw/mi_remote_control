@@ -1,3 +1,4 @@
+import Darwin
 import Testing
 @testable import MiRemote
 
@@ -103,5 +104,132 @@ struct VoiceTriggerTests {
         #expect(tap.press(appB, nowNs: 3_000_000_000) == .startTap(tapDoubaoCfg, token: 5))
         #expect(tap.confirm(token: 4, emitted: true) == .stale)
         #expect(tap.confirm(token: 5, emitted: true) == .started)
+    }
+
+    @Test func rejectedTapStopPreservesIMEWhileRejectedTapStartRestoresIME() {
+        var machine = VoiceTriggerStateMachine()
+        var currentPid: pid_t? = 101
+        var restoreCalls = 0
+        var emitCalls = 0
+
+        let startRequest = VoiceTriggerRequest(
+            context: VoiceTriggerContext(processID: 101, config: tapDoubaoCfg),
+            isTapStop: false,
+            currentProcess: { currentPid }
+        )
+        let startOutcome = VoiceTriggerExecutor.runBegin(
+            machine: &machine,
+            request: startRequest,
+            bumpRestoreGeneration: {},
+            switchIME: { _ in currentPid = 202 },
+            restoreIME: { _ in restoreCalls += 1 },
+            emit: { _, _ in emitCalls += 1; return true }
+        )
+        #expect(startOutcome == .rejected(.foregroundMismatch, restoreIME: true))
+        #expect(restoreCalls == 1)
+        #expect(emitCalls == 0)
+
+        currentPid = 101
+        let stopRequest = VoiceTriggerRequest(
+            context: VoiceTriggerContext(processID: 101, config: tapDoubaoCfg),
+            isTapStop: true,
+            currentProcess: { currentPid }
+        )
+        let stopOutcome = VoiceTriggerExecutor.runBegin(
+            machine: &machine,
+            request: stopRequest,
+            bumpRestoreGeneration: {},
+            switchIME: { _ in currentPid = 202 },
+            restoreIME: { _ in restoreCalls += 1 },
+            emit: { _, _ in emitCalls += 1; return true }
+        )
+        #expect(stopOutcome == .rejected(.foregroundMismatch, restoreIME: false))
+        #expect(restoreCalls == 1)
+        #expect(emitCalls == 0)
+        #expect(machine.shutdown() == nil)
+    }
+
+    @Test func invalidatedBeginRequestSkipsEmitBeforeAndAfterIMESwitch() {
+        var machine = VoiceTriggerStateMachine()
+        var switchCalls = 0
+        var emitCalls = 0
+
+        let preInvalid = VoiceTriggerRequest(
+            context: VoiceTriggerContext(processID: 101, config: tapDoubaoCfg),
+            isTapStop: true,
+            isValid: { false },
+            currentProcess: { 101 }
+        )
+        let preOutcome = VoiceTriggerExecutor.runBegin(
+            machine: &machine,
+            request: preInvalid,
+            bumpRestoreGeneration: {},
+            switchIME: { _ in switchCalls += 1 },
+            restoreIME: { _ in },
+            emit: { _, _ in emitCalls += 1; return true }
+        )
+        #expect(preOutcome == .rejected(.invalidated, restoreIME: false))
+        #expect(switchCalls == 0)
+        #expect(emitCalls == 0)
+
+        var stillValid = true
+        let midInvalid = VoiceTriggerRequest(
+            context: VoiceTriggerContext(processID: 101, config: tapDoubaoCfg),
+            isTapStop: true,
+            isValid: { stillValid },
+            currentProcess: { 101 }
+        )
+        let midOutcome = VoiceTriggerExecutor.runBegin(
+            machine: &machine,
+            request: midInvalid,
+            bumpRestoreGeneration: {},
+            switchIME: { _ in
+                switchCalls += 1
+                stillValid = false
+            },
+            restoreIME: { _ in },
+            emit: { _, _ in emitCalls += 1; return true }
+        )
+        #expect(midOutcome == .rejected(.invalidated, restoreIME: false))
+        #expect(switchCalls == 1)
+        #expect(emitCalls == 0)
+        #expect(machine.shutdown() == nil)
+    }
+
+    @Test func emitFailureRejectsWithoutClaimingSuccess() {
+        var machine = VoiceTriggerStateMachine()
+        var restoreCalls = 0
+
+        let startOutcome = VoiceTriggerExecutor.runBegin(
+            machine: &machine,
+            request: VoiceTriggerRequest(
+                context: VoiceTriggerContext(processID: 101, config: tapDoubaoCfg),
+                isTapStop: false,
+                currentProcess: { 101 }
+            ),
+            bumpRestoreGeneration: {},
+            switchIME: { _ in },
+            restoreIME: { _ in restoreCalls += 1 },
+            emit: { _, _ in false }
+        )
+        #expect(startOutcome == .rejected(.emitFailed, restoreIME: true))
+        #expect(restoreCalls == 1)
+        #expect(machine.shutdown() == nil)
+
+        let stopOutcome = VoiceTriggerExecutor.runBegin(
+            machine: &machine,
+            request: VoiceTriggerRequest(
+                context: VoiceTriggerContext(processID: 101, config: tapDoubaoCfg),
+                isTapStop: true,
+                currentProcess: { 101 }
+            ),
+            bumpRestoreGeneration: {},
+            switchIME: { _ in },
+            restoreIME: { _ in restoreCalls += 1 },
+            emit: { _, _ in false }
+        )
+        #expect(stopOutcome == .rejected(.emitFailed, restoreIME: false))
+        #expect(restoreCalls == 1)
+        #expect(machine.shutdown() == nil)
     }
 }

@@ -1234,7 +1234,7 @@ enum SelfTest {
                 io: VoiceBridgeApp.VoiceIO(
                     engageMic: { _ in inputSwitches += 1; return true },
                     restoreMic: { inputRestores += 1; return true },
-                    begin: { context, _, done in keys.append(context.config); done(true) }, end: { releases.append($0) },
+                    begin: { request, done in keys.append(request.context.config); done(true) }, end: { releases.append($0) },
                     cancel: {}, shutdown: {}
                 ),
                 schedule: { work.append(($0, $1)) },

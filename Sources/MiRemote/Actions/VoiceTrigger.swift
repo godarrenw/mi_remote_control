@@ -48,6 +48,23 @@ struct VoiceTriggerContext: Equatable {
     let config: VoiceTriggerConfig
 }
 
+struct VoiceTriggerRequest {
+    let context: VoiceTriggerContext
+    let isTapStop: Bool
+    let isValid: () -> Bool
+    let currentProcess: () -> pid_t?
+
+    init(context: VoiceTriggerContext,
+         isTapStop: Bool = false,
+         isValid: @escaping () -> Bool = { true },
+         currentProcess: @escaping () -> pid_t?) {
+        self.context = context
+        self.isTapStop = isTapStop
+        self.isValid = isValid
+        self.currentProcess = currentProcess
+    }
+}
+
 /// CGEvent 热键是全局发送的。用发起进程识别会话，避免把结束热键发给另一个 App。
 struct TapVoiceSession {
     static let timeoutSeconds = 60
@@ -235,6 +252,65 @@ struct VoiceTriggerStateMachine {
     }
 }
 
+/// 触发队列上单次 begin 的可执行核心，将 TIS/CGEvent 副作用注入以便单测覆盖取消、拒发与发键失败。
+struct VoiceTriggerExecutor {
+    enum Rejection: Equatable {
+        case invalidated
+        case foregroundMismatch
+        case emitFailed
+    }
+
+    enum Outcome: Equatable {
+        case skipped
+        case emitted(VoiceTriggerStateMachine.Emission)
+        case rejected(Rejection, restoreIME: Bool)
+    }
+
+    static func runBegin(
+        machine: inout VoiceTriggerStateMachine,
+        request: VoiceTriggerRequest,
+        bumpRestoreGeneration: () -> Void,
+        switchIME: (VoiceTriggerConfig) -> Void,
+        restoreIME: (VoiceTriggerConfig) -> Void,
+        emit: (VoiceTriggerStateMachine.Emission, VoiceTriggerConfig) -> Bool
+    ) -> Outcome {
+        guard request.isValid() else { return .rejected(.invalidated, restoreIME: false) }
+        let cfg = request.context.config
+        let result = machine.begin(config: cfg)
+        if let cleanup = result.cleanupBeforeStart {
+            _ = emit(cleanup.emission, cleanup.config)
+            if cleanup.config.imeBundlePrefix != nil && cfg.imeBundlePrefix == nil {
+                restoreIME(cleanup.config)
+            }
+        }
+        guard result.emission != .none else { return .skipped }
+        if cfg.imeBundlePrefix != nil {
+            bumpRestoreGeneration()
+            switchIME(cfg)
+        }
+        // 切输入法期间会话可能已被 discardTap 清理，发键前必须复核请求是否仍有效。
+        guard request.isValid() else {
+            _ = machine.end(keepTapOpen: false)
+            return .rejected(.invalidated, restoreIME: false)
+        }
+        // 输入法准备可能已等待一段时间，发全局单击前重新检查前台进程。
+        if cfg.mode == .tap, request.currentProcess() != request.context.processID {
+            _ = machine.end(keepTapOpen: false)
+            // 结束请求被拒绝时原单击会话仍保持打开，不能提前切走正在使用的输入法。
+            let shouldRestoreIME = !request.isTapStop
+            if shouldRestoreIME { restoreIME(cfg) }
+            return .rejected(.foregroundMismatch, restoreIME: shouldRestoreIME)
+        }
+        guard emit(result.emission, cfg) else {
+            _ = machine.end(keepTapOpen: false)
+            let shouldRestoreIME = !request.isTapStop
+            if shouldRestoreIME { restoreIME(cfg) }
+            return .rejected(.emitFailed, restoreIME: shouldRestoreIME)
+        }
+        return .emitted(result.emission)
+    }
+}
+
 enum VoiceTrigger {
 
     private static var savedInputSource: TISInputSource?
@@ -306,13 +382,13 @@ enum VoiceTrigger {
 
     // MARK: - 按键合成
 
-    private static func post(down: Bool, config: VoiceTriggerConfig) {
+    private static func post(down: Bool, config: VoiceTriggerConfig) -> Bool {
         guard let (keycode, flag, deviceBit) = VoiceTriggerConfig.keyTable[config.keyName] else {
             FileHandle.standardError.write("未知触发键名: \(config.keyName)\n".data(using: .utf8)!)
-            return
+            return false
         }
         let src = CGEventSource(stateID: .hidSystemState)
-        guard let ev = CGEvent(keyboardEventSource: src, virtualKey: keycode, keyDown: down) else { return }
+        guard let ev = CGEvent(keyboardEventSource: src, virtualKey: keycode, keyDown: down) else { return false }
         if let flag {
             // 修饰键的真实事件是 flagsChanged：按下=带修饰位，抬起=清空。
             // 直接发 keyDown/keyUp 型事件豆包等监听方看不见。
@@ -325,24 +401,27 @@ enum VoiceTrigger {
             ev.flags = flags
         }
         ev.post(tap: .cghidEventTap)
+        return true
     }
 
-    private static func tap(_ cfg: VoiceTriggerConfig) {
-        post(down: true, config: cfg)
+    private static func tap(_ cfg: VoiceTriggerConfig) -> Bool {
+        guard post(down: true, config: cfg) else { return false }
         usleep(25_000)
-        post(down: false, config: cfg)
+        return post(down: false, config: cfg)
     }
 
-    private static func emit(_ emission: VoiceTriggerStateMachine.Emission, config cfg: VoiceTriggerConfig) {
+    @discardableResult
+    private static func emit(_ emission: VoiceTriggerStateMachine.Emission, config cfg: VoiceTriggerConfig) -> Bool {
         switch emission {
-        case .none: break
-        case .keyDown: post(down: true, config: cfg)
-        case .keyUp: post(down: false, config: cfg)
-        case .tap: tap(cfg)
+        case .none: return false
+        case .keyDown: return post(down: true, config: cfg)
+        case .keyUp: return post(down: false, config: cfg)
+        case .tap: return tap(cfg)
         case .doubleTap:
-            tap(cfg)
+            let first = tap(cfg)
             usleep(80_000)
-            tap(cfg)
+            let second = tap(cfg)
+            return first && second
         }
     }
 
@@ -362,40 +441,32 @@ enum VoiceTrigger {
     private static let releaseDebounceMs = 250
 
     /// 遥控器语音键按下
-    static func begin(_ context: VoiceTriggerContext,
-                      currentProcess: @escaping () -> pid_t?,
+    static func begin(_ request: VoiceTriggerRequest,
                       completion: @escaping (Bool) -> Void = { _ in }) {
         queue.async {
-            let cfg = context.config
+            guard request.isValid() else {
+                completion(false)
+                return
+            }
             releaseWork?.cancel()
             releaseWork = nil
-            let result = machine.begin(config: cfg)
-            if let cleanup = result.cleanupBeforeStart {
-                emit(cleanup.emission, config: cleanup.config)
-                if cleanup.config.imeBundlePrefix != nil && cfg.imeBundlePrefix == nil {
-                    restoreIMEIfNeeded(cleanup.config)
+            let outcome = VoiceTriggerExecutor.runBegin(
+                machine: &machine,
+                request: request,
+                bumpRestoreGeneration: { restoreGeneration &+= 1 },
+                switchIME: switchIMEIfNeeded,
+                restoreIME: restoreIMEIfNeeded,
+                emit: emit
+            )
+            switch outcome {
+            case .emitted(let emission):
+                if emission == .keyDown {
+                    downAtNs = DispatchTime.now().uptimeNanoseconds
                 }
-            }
-            guard result.emission != .none else {
+                completion(true)
+            case .skipped, .rejected:
                 completion(false)
-                return
             }
-            if cfg.imeBundlePrefix != nil {
-                restoreGeneration &+= 1      // 仅在需要切输入法的新动作启动时作废前一会话在途的 IME 延迟恢复
-                switchIMEIfNeeded(cfg)
-            }
-            // 输入法准备可能已等待一段时间，发全局单击前重新检查前台进程。
-            if cfg.mode == .tap, currentProcess() != context.processID {
-                _ = machine.end(keepTapOpen: false)
-                restoreIMEIfNeeded(cfg)
-                completion(false)
-                return
-            }
-            emit(result.emission, config: cfg)
-            if result.emission == .keyDown {
-                downAtNs = DispatchTime.now().uptimeNanoseconds
-            }
-            completion(true)
         }
     }
 

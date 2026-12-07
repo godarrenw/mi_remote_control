@@ -310,6 +310,32 @@ final class VoiceBridgeApp: ATVVBridgeDelegate {
     static let stopTailTimeout: DispatchTimeInterval = .seconds(3)
     static let micRestoreRetryDelay: DispatchTimeInterval = .milliseconds(300)
     static let micRestoreMaxRetries = 3
+    static let shutdownMicRestoreMaxRetries = 3
+    static let shutdownMicRestoreRetryDelayUs: useconds_t = 50_000
+
+    /// 跨队列生效的单击请求阀门：discardTap 立即作废，VoiceTrigger 队列发键前直接读锁复核。
+    private final class TapRequestGate: @unchecked Sendable {
+        private let lock = NSLock()
+        private var activeToken: UInt64?
+
+        func activate(_ token: UInt64) {
+            lock.withLock { activeToken = token }
+        }
+
+        func isActive(_ token: UInt64) -> Bool {
+            lock.withLock { activeToken == token }
+        }
+
+        func clear(_ token: UInt64) {
+            lock.withLock {
+                if activeToken == token { activeToken = nil }
+            }
+        }
+
+        func invalidate() {
+            lock.withLock { activeToken = nil }
+        }
+    }
 
     /// ATVV 回调、设置更新和定时恢复共用同一队列，旧计时器不能踩到新会话。
     let queue = DispatchQueue(label: "com.miremote.atvv", qos: .userInitiated)
@@ -356,6 +382,7 @@ final class VoiceBridgeApp: ATVVBridgeDelegate {
     private var tapTimeout: DispatchWorkItem?
     private var stopTimeout: DispatchWorkItem?
     private var tapSession = TapVoiceSession()
+    private let tapRequestGate = TapRequestGate()
 
     /// GUI 状态反馈钩子（ATVV 队列回调）。
     var onConnection: ((Bool, String?) -> Void)?
@@ -367,7 +394,7 @@ final class VoiceBridgeApp: ATVVBridgeDelegate {
     struct VoiceIO {
         var engageMic: (String) -> Bool = DefaultInput.engage
         var restoreMic: () -> Bool = DefaultInput.restore
-        var begin: (VoiceTriggerContext, @escaping () -> pid_t?, @escaping (Bool) -> Void) -> Void = VoiceTrigger.begin
+        var begin: (VoiceTriggerRequest, @escaping (Bool) -> Void) -> Void = VoiceTrigger.begin
         var end: (Bool) -> Void = VoiceTrigger.end
         var cancel: () -> Void = VoiceTrigger.cancel
         var shutdown: () -> Void = VoiceTrigger.shutdown
@@ -376,6 +403,7 @@ final class VoiceBridgeApp: ATVVBridgeDelegate {
     private let io: VoiceIO
     private let schedule: (DispatchTimeInterval, DispatchWorkItem) -> Void
     private let nowNs: () -> UInt64
+    private let shutdownSleep: (useconds_t) -> Void
 
     /// 语音会话期间默认麦克风的切换目标（前缀匹配；默认 BlackHole，配置可换）。
     private let micDeviceName: String
@@ -384,7 +412,8 @@ final class VoiceBridgeApp: ATVVBridgeDelegate {
          switchInput: Bool, doubao: Bool, micDeviceName: String = "BlackHole",
          extraSink: PCMSink? = nil, sinkOverride: PCMSink? = nil, io: VoiceIO = VoiceIO(),
          schedule: ((DispatchTimeInterval, DispatchWorkItem) -> Void)? = nil,
-         nowNs: @escaping () -> UInt64 = { DispatchTime.now().uptimeNanoseconds }) {
+         nowNs: @escaping () -> UInt64 = { DispatchTime.now().uptimeNanoseconds },
+         shutdownSleep: @escaping (useconds_t) -> Void = { usleep($0) }) {
         self.post = PCMPostprocessor(gainDB: gainDB)
         self.verbose = verbose
         self.switchInput = switchInput
@@ -394,6 +423,7 @@ final class VoiceBridgeApp: ATVVBridgeDelegate {
             queue.asyncAfter(deadline: .now() + delay, execute: work)
         }
         self.nowNs = nowNs
+        self.shutdownSleep = shutdownSleep
         self.micDeviceName = micDeviceName
         queue.setSpecific(key: queueKey, value: ())
         if let sinkOverride {
@@ -505,19 +535,38 @@ final class VoiceBridgeApp: ATVVBridgeDelegate {
     private func discardTap() -> Bool {
         tapTimeout?.cancel()
         tapTimeout = nil
+        tapRequestGate.invalidate()
         let wasOpen = tapSession.reset()
         if wasOpen { io.cancel() }
         return wasOpen
     }
 
-    /// 先排空 ATVV 回调，再在生命周期线程同步清理触发键。
-    func forceEndSessionIfActive() {
-        queue.sync {
+    private func restoreMicrophoneSynchronously(maxRetries: Int) -> Bool {
+        restoreWork?.cancel()
+        restoreWork = nil
+        guard micEngaged else { return true }
+        for attempt in 0...maxRetries {
+            if attempt > 0 { shutdownSleep(Self.shutdownMicRestoreRetryDelayUs) }
+            // 每次重试均通过 DefaultInput.restore 重新读取当前默认输入，若用户已改选则不覆盖并返回 true。
+            if io.restoreMic() {
+                micEngaged = false
+                return true
+            }
+        }
+        log("退出时恢复默认输入失败（已重试 \(maxRetries) 次），请检查系统默认麦克风是否仍停留在 \(micDeviceName)")
+        return false
+    }
+
+    /// 先排空 ATVV 回调，再在生命周期线程同步清理触发键。返回默认输入是否已安全归还（或确认用户改选）。
+    @discardableResult
+    func forceEndSessionIfActive() -> Bool {
+        let micRestored = queue.sync { () -> Bool in
             endVoiceSession(aborted: false)
             _ = discardTap()
-            restoreMicrophone(allowRetry: false)
+            return restoreMicrophoneSynchronously(maxRetries: Self.shutdownMicRestoreMaxRetries)
         }
         io.shutdown()
+        return micRestored
     }
 
     func atvvAudioFrame(_ frame: Data, sync: (predictor: Int16, stepIndex: Int)?) {
@@ -587,20 +636,30 @@ final class VoiceBridgeApp: ATVVBridgeDelegate {
         case .blockedByForeground:
             log("单击录音仍绑定发起 App，请切回后再按语音键")
             return
-        case .startTap(let config, let token), .stopTap(let config, let token):
-            let pressSessionID = sessionID
-            beginTrigger(config, processID: processID) { [weak self] emitted in
-                self?.onQueue {
-                    self?.handleTapResult(token: token, emitted: emitted, pressSessionID: pressSessionID)
-                }
-            }
+        case .startTap(let config, let token):
+            startTapTrigger(config, processID: processID, token: token, isStop: false)
+        case .stopTap(let config, let token):
+            startTapTrigger(config, processID: processID, token: token, isStop: true)
         case .other(let config):
-            beginTrigger(config, processID: processID) { _ in }
+            beginTrigger(config, processID: processID, isTapStop: false, isValid: { true }) { _ in }
             triggered = true
         }
     }
 
+    private func startTapTrigger(_ config: VoiceTriggerConfig, processID: pid_t?,
+                                 token: UInt64, isStop: Bool) {
+        let pressSessionID = sessionID
+        tapRequestGate.activate(token)
+        beginTrigger(config, processID: processID, isTapStop: isStop,
+                     isValid: { [tapRequestGate] in tapRequestGate.isActive(token) }) { [weak self] emitted in
+            self?.onQueue {
+                self?.handleTapResult(token: token, emitted: emitted, pressSessionID: pressSessionID)
+            }
+        }
+    }
+
     private func handleTapResult(token: UInt64, emitted: Bool, pressSessionID: UInt64) {
+        tapRequestGate.clear(token)
         switch tapSession.confirm(token: token, emitted: emitted) {
         case .started:
             // 超时从开始键实际发出后开始，遥控器漏发 STOP 也能清理。
@@ -639,10 +698,15 @@ final class VoiceBridgeApp: ATVVBridgeDelegate {
     }
 
     private func beginTrigger(_ config: VoiceTriggerConfig, processID: pid_t?,
+                              isTapStop: Bool, isValid: @escaping () -> Bool,
                               completion: @escaping (Bool) -> Void) {
-        io.begin(VoiceTriggerContext(processID: processID, config: config), { [resolveTriggerContext] in
-            resolveTriggerContext().processID
-        }, completion)
+        let request = VoiceTriggerRequest(
+            context: VoiceTriggerContext(processID: processID, config: config),
+            isTapStop: isTapStop,
+            isValid: isValid,
+            currentProcess: { [resolveTriggerContext] in resolveTriggerContext().processID }
+        )
+        io.begin(request, completion)
     }
 }
 
@@ -958,7 +1022,7 @@ final class AppServices {
         // 先同步排空 ATVV 队列，再从生命周期线程收尾 VoiceBridgeApp；否则首帧回调
         // 可在 forceEnd 之后重新 begin，CLI 紧接 exit 时还会截断 BLE teardown。
         bridge.stopAndWait()
-        voiceApp.forceEndSessionIfActive()   // 同步松触发键、还原输入法/麦克风
+        let micRestored = voiceApp.forceEndSessionIfActive()   // 同步松触发键、还原输入法/麦克风
         // observer / 回调解除：旧服务对象可释放，重新 start 不叠加回调。
         let wsnc = NSWorkspace.shared.notificationCenter
         workspaceObservers.forEach { wsnc.removeObserver($0) }
@@ -967,8 +1031,11 @@ final class AppServices {
         ActionRunner.onAppMRUBack = nil
         // shell 动作派生的活动进程组：TERM→KILL 清扫，超时承诺随服务生命周期兑现。
         ShellProcessRegistry.shared.terminateAll()
+        if !micRestored {
+            log("服务停止完成，但默认输入设备未能恢复")
+        }
         log("服务已停止")
-        return restored
+        return restored && micRestored
     }
 
     /// 热加载映射配置（UI 写回 config.json 后调用）。
