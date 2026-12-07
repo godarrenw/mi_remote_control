@@ -380,6 +380,10 @@ final class WAVSink: PCMSink {
         }
     }
 
+    func streamAborted() {
+        lock.withLock { samples.removeAll(keepingCapacity: true) }
+    }
+
     /// 手写 44 字节 WAV 头 + PCM 数据。
     private static func writeWAV(samples: [Int16], sampleRate: Double, to url: URL) throws {
         let channels: UInt16 = 1
@@ -427,4 +431,5 @@ final class TeeSink: PCMSink {
     func streamStarted(sampleRate: Double) { sinks.forEach { $0.streamStarted(sampleRate: sampleRate) } }
     func write(_ samples: [Int16]) { sinks.forEach { $0.write(samples) } }
     func streamStopped() { sinks.forEach { $0.streamStopped() } }
+    func streamAborted() { sinks.forEach { $0.streamAborted() } }
 }

@@ -41,6 +41,12 @@ protocol PCMSink: AnyObject {
     func write(_ samples: [Int16])
     /// 语音流结束
     func streamStopped()
+    /// 链路中断，释放会话资源。
+    func streamAborted()
+}
+
+extension PCMSink {
+    func streamAborted() { streamStopped() }
 }
 
 // MARK: - M2 按键映射契约
