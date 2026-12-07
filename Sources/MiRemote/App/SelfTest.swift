@@ -73,6 +73,16 @@ private func rms(_ a: [Int16], _ b: [Int16]) -> Double {
     return (a.isEmpty ? 0 : (acc / Double(a.count)).squareRoot())
 }
 
+private final class RecordingPCMSink: PCMSink {
+    private(set) var startCount = 0
+    private(set) var writeCount = 0
+    private(set) var stopCount = 0
+
+    func streamStarted(sampleRate: Double) { startCount += 1 }
+    func write(_ samples: [Int16]) { writeCount += 1 }
+    func streamStopped() { stopCount += 1 }
+}
+
 enum SelfTest {
     private static var failures = 0
 
@@ -234,10 +244,31 @@ enum SelfTest {
         // M2 模块自测
         expect(MappingEngine.selfCheck(), "MappingEngine 状态机自测")
         expect(MappingEngine.directionRepeatSelfCheck(), "方向键连发与权限失效自测")
+        expect(MappingEngine.mouseScrollSelfCheck(), "鼠标滚轮短按、长按、松手和中断自测")
         expect(ActionRunner.selfCheck(), "ActionRunner 键表/修饰位自测")
         expect(WorkspaceActions.selfCheck(), "WorkspaceActions 工作区动作目录自测")
         expect(Set(KeyRemapper.entries.map(\.src)).isSuperset(of: [0x700000080, 0x700000081]),
                "音量键进入映射引擎（基础音量 / AI 数字 2、3）")
+
+        do {
+            let location = CGPoint(x: 137, y: 204)
+            for (direction, delta) in [(MouseScroll.Direction.up, Int64(24)), (.down, -24)] {
+                let scroll = MouseScroll(direction: direction, pixelsPerTick: 24)
+                let event = ActionRunner.makeMouseScrollEvent(scroll, at: location)
+                expect(event?.type == .scrollWheel && event?.location == location
+                       && event?.getIntegerValueField(.scrollWheelEventIsContinuous) == 1
+                       && event?.getIntegerValueField(.scrollWheelEventPointDeltaAxis1) == delta
+                       && event?.getIntegerValueField(.scrollWheelEventPointDeltaAxis2) == 0,
+                       "鼠标滚轮 \(direction) 生成指定坐标的垂直像素事件")
+            }
+            let d = JSONDecoder()
+            expect(try d.decode(Action.self, from: Data(#"{"type":"mouse_scroll","direction":"up"}"#.utf8))
+                       == .mouseScroll(MouseScroll(direction: .up)), "鼠标滚轮参数可省略")
+            let limits = #"{"type":"mouse_scroll","direction":"down","pixelsPerTick":999,"repeatMs":-1}"#
+            expect(try d.decode(Action.self, from: Data(limits.utf8))
+                       == .mouseScroll(MouseScroll(direction: .down, pixelsPerTick: 120, repeatMs: 8)),
+                   "鼠标滚轮参数限制在安全范围")
+        } catch { expect(false, "鼠标滚轮配置解析", "\(error)") }
 
         // M4-1. Action JSON 编解码往返（全部新旧 case）
         do {
@@ -248,6 +279,7 @@ enum SelfTest {
                 .windowCycle(scope: "app"), .windowCycle(scope: "global"),
                 .tabJump(dir: 1, index: nil), .tabJump(dir: -1, index: nil), .tabJump(dir: nil, index: 3),
                 .focusInput, .mouseMode,
+                .mouseScroll(MouseScroll(direction: .down, pixelsPerTick: 24, repeatMs: 32)),
                 .macro(steps: [.action(.keyStroke(key: "return", mods: [])),
                                .delay(ms: 100), .text("hello 世界"),
                                .action(.macro(steps: [.text("x")]))]),
@@ -1125,7 +1157,7 @@ enum SelfTest {
             let old = #"{"holdMs":350,"doubleMs":250}"#
             let s = try? JSONDecoder().decode(MappingConfig.Settings.self, from: Data(old.utf8))
             expect(s != nil && s?.remoteVendorID == nil && s?.remoteProductID == nil
-                   && s?.voiceOutputDevice == nil && s?.terminalApps == nil,
+                   && s?.voiceOutputDevice == nil && s?.voiceCustomOutputDevice == nil && s?.terminalApps == nil,
                    "旧 settings JSON 解码兼容（新字段全 nil）")
             let new = #"{"holdMs":350,"doubleMs":250,"remoteVendorID":4660,"remoteProductID":43981,"voiceOutputDevice":"Loopback Audio","terminalApps":["com.example.term"]}"#
             let s2 = try? JSONDecoder().decode(MappingConfig.Settings.self, from: Data(new.utf8))
@@ -1133,6 +1165,15 @@ enum SelfTest {
                    && s2?.voiceOutputDevice == "Loopback Audio"
                    && s2?.terminalApps == ["com.example.term"],
                    "新 settings 字段解码")
+
+            var selection = MappingConfig.Settings()
+            selection.voiceOutputDevice = "MiRemoteV 2ch"
+            selection.voiceCustomOutputDevice = "Loopback Audio"
+            let saved = try? JSONEncoder().encode(selection)
+            let restored = saved.flatMap { try? JSONDecoder().decode(MappingConfig.Settings.self, from: $0) }
+            expect(restored?.voiceOutputDevice == "MiRemoteV 2ch"
+                   && restored?.voiceCustomOutputDevice == "Loopback Audio",
+                   "保存当前声卡后保留可切回的自定义设备")
         }
 
         // CZ-2. 遥控器 VID/PID 注入贯通：hidutil matching 串与 VID/PID 同步生成，
@@ -1175,6 +1216,72 @@ enum SelfTest {
             let bad = AppServices.startupVoiceTriggerConfig(
                 globalRule: rule, cliKey: "no_such_key", cliMode: "no_such_mode", cliIME: nil)
             expect(bad.keyName == "fn" && bad.mode == .tap, "CLI 坏值安全回落配置值")
+        }
+
+        // CZ-5. 模式 B 的契约是「只触发、不碰音频」：即使收到遥控器音频帧，
+        // 也不能启动、写入或停止 BlackHole sink；模式 A 保持完整音频生命周期。
+        do {
+            let macSink = RecordingPCMSink()
+            let macMic = VoiceBridgeApp(outputName: nil, wavPath: nil, gainDB: 0, verbose: false,
+                                        switchInput: false, doubao: false, sinkOverride: macSink)
+            macMic.configureVoiceMode(routeRemoteAudio: false, switchInput: false, doubao: false)
+            macMic.atvvVoiceStarted()
+            macMic.atvvAudioFrame(Data([0x00]), sync: nil)
+            macMic.atvvVoiceStopped()
+            expect(macSink.startCount == 0 && macSink.writeCount == 0 && macSink.stopCount == 0,
+                   "Mac 麦克风模式完全绕过 PCM/BlackHole sink")
+
+            let remoteSink = RecordingPCMSink()
+            let remoteMic = VoiceBridgeApp(outputName: nil, wavPath: nil, gainDB: 0, verbose: false,
+                                           switchInput: false, doubao: false, sinkOverride: remoteSink)
+            remoteMic.configureVoiceMode(routeRemoteAudio: true, switchInput: false, doubao: false)
+            remoteMic.atvvVoiceStarted()
+            remoteMic.atvvAudioFrame(Data([0x00]), sync: nil)
+            remoteMic.atvvVoiceStopped()
+            expect(remoteSink.startCount == 1 && remoteSink.writeCount == 1 && remoteSink.stopCount == 1,
+                   "遥控器麦克风模式保留 PCM sink 完整生命周期")
+
+            remoteMic.atvvVoiceStarted()
+            remoteMic.configureVoiceMode(routeRemoteAudio: false, switchInput: false, doubao: false)
+            remoteMic.atvvVoiceStarted()
+            remoteMic.atvvAudioFrame(Data([0x00]), sync: nil)
+            remoteMic.atvvVoiceStopped()
+            expect(remoteSink.startCount == 2 && remoteSink.writeCount == 2 && remoteSink.stopCount == 2,
+                   "切换模式后的重复 START 保留当前会话路由并对称停止")
+
+            remoteMic.atvvVoiceStarted()
+            remoteMic.atvvAudioFrame(Data([0x00]), sync: nil)
+            remoteMic.atvvVoiceStopped()
+            expect(remoteSink.startCount == 2 && remoteSink.writeCount == 2 && remoteSink.stopCount == 2,
+                   "下一次语音会话采用更新后的麦克风模式")
+
+            remoteMic.configureVoiceMode(routeRemoteAudio: true, switchInput: false, doubao: false)
+            remoteMic.atvvVoiceStarted()
+            remoteMic.atvvDisconnected(error: nil)
+            expect(remoteSink.startCount == 3 && remoteSink.stopCount == 3,
+                   "活动语音会话断连时停止已启用的 PCM sink")
+
+            remoteMic.atvvVoiceStarted()
+            remoteMic.atvvAudioFrame(Data([0x00]), sync: nil)
+            remoteMic.atvvVoiceStopped()
+            expect(remoteSink.startCount == 4 && remoteSink.writeCount == 3 && remoteSink.stopCount == 4,
+                   "断连后的新 START 可以启动并结束新会话")
+        }
+
+        do {
+            let url = FileManager.default.temporaryDirectory
+                .appendingPathComponent("miremote-selftest-\(UUID().uuidString).wav")
+            defer { try? FileManager.default.removeItem(at: url) }
+            let sink = TeeSink([WAVSink(url: url)])
+            sink.streamStarted(sampleRate: 16000)
+            sink.write([12])
+            sink.streamStopped()
+            let completed = try? Data(contentsOf: url)
+            sink.streamStarted(sampleRate: 16000)
+            sink.write([42, 43])
+            sink.streamAborted()
+            expect(completed?.count == 46 && (try? Data(contentsOf: url)) == completed,
+                   "中断语音流保留上一段完整 WAV")
         }
 
         print(failures == 0 ? "SELF-TEST PASS" : "SELF-TEST FAIL (\(failures))")

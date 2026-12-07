@@ -125,17 +125,31 @@ struct ShortcutRecorderSheet: View {
 @MainActor
 struct ActionPicker: View {
     var action: Action?
+    var isGesture = false
+    var inheritedGesture: Action? = nil
     var onChange: (Action?) -> Void
 
     @State private var showRecorder = false
     @State private var showShell = false
     @State private var shellText = ""
     @State private var showMacro = false
+    @State private var showScroll = false
+    @State private var scrollDirection: MouseScroll.Direction = .up
+
+    private var selectionLabel: String {
+        if action == nil, let inheritedGesture {
+            return "继承全局 · \(ActionSummary.describeGesture(inheritedGesture))"
+        }
+        return isGesture ? ActionSummary.describeGesture(action) : ActionSummary.describe(action)
+    }
 
     var body: some View {
         Menu {
             // 高频动作在前，进阶项靠后（渐进披露）；覆盖 Contracts.Action 全部类型
-            Button("无") { onChange(nil) }
+            Button(inheritedGesture == nil ? "无" : "继承全局") { onChange(nil) }
+            if inheritedGesture != nil {
+                Button("禁用手势") { onChange(Action.none) }
+            }
             Button("发送按键…") { showRecorder = true }
                 .help("录制一个真实键盘快捷键，按遥控键时替你按下")
             Menu("系统功能") {
@@ -147,8 +161,10 @@ struct ActionPicker: View {
                 .help("一键直达某个 App（比循环切换快得多）")
             Button("回到上一个 App") { onChange(.system("app_mru_back")) }
                 .help("按最近使用顺序切回刚才用的那个 App")
-            Button("语音输入") { onChange(.voice) }
-                .help("按住说话，经语音链路出字")
+            if !isGesture {
+                Button("语音输入") { onChange(.voice) }
+                    .help("按住说话，经语音链路出字")
+            }
             Menu("窗口与标签") {
                 Button("窗口循环（同应用）") { onChange(.windowCycle(scope: "app")) }
                     .help("在当前 App 的多个窗口间循环切换")
@@ -165,6 +181,10 @@ struct ActionPicker: View {
             }
             Button("鼠标模式开关") { onChange(.mouseMode) }
                 .help("方向键变鼠标移动、OK 变点击，再触发一次退出")
+            Menu("鼠标滚轮") {
+                Button("向上…") { editScroll(.up) }
+                Button("向下…") { editScroll(.down) }
+            }
             Button("聚焦输入框") { onChange(.focusInput) }
                 .help("自动把光标放进前台 App 的输入框")
             Menu("打开浮层") {
@@ -180,9 +200,11 @@ struct ActionPicker: View {
             .help("执行一条命令行（进阶）")
             Button("宏（输入一段文本）…") { showMacro = true }
                 .help("按一下键输入整段文字，可选结尾自动回车；多步复杂宏可在配置文件中编写")
-            Menu("按住进入功能模式") {
-                ForEach(1...3, id: \.self) { n in
-                    Button(modeDisplayName(n)) { onChange(.layerMomentary(n)) }
+            if !isGesture {
+                Menu("按住进入功能模式") {
+                    ForEach(1...3, id: \.self) { n in
+                        Button(modeDisplayName(n)) { onChange(.layerMomentary(n)) }
+                    }
                 }
             }
             Menu("开关功能模式") {
@@ -191,7 +213,7 @@ struct ActionPicker: View {
                 }
             }
         } label: {
-            Text(ActionSummary.describe(action))
+            Text(selectionLabel)
                 .lineLimit(1)
                 .frame(minWidth: 130, alignment: .leading)
         }
@@ -202,6 +224,9 @@ struct ActionPicker: View {
         }
         .sheet(isPresented: $showMacro) {
             MacroTextSheet(current: action) { onChange($0) }
+        }
+        .sheet(isPresented: $showScroll) {
+            ScrollSettingsSheet(direction: scrollDirection, current: action) { onChange($0) }
         }
         .sheet(isPresented: $showShell) {
             VStack(alignment: .leading, spacing: 12) {
@@ -221,6 +246,57 @@ struct ActionPicker: View {
                 }
             }
             .padding(Spacing.sheetPadding)
+        }
+    }
+
+    private func editScroll(_ direction: MouseScroll.Direction) {
+        scrollDirection = direction
+        showScroll = true
+    }
+
+    @MainActor
+    private struct ScrollSettingsSheet: View {
+        let direction: MouseScroll.Direction
+        let onConfirm: (Action) -> Void
+        @Environment(\.dismiss) private var dismiss
+        @State private var pixels: Int
+        @State private var interval: Int
+
+        init(direction: MouseScroll.Direction, current: Action?, onConfirm: @escaping (Action) -> Void) {
+            self.direction = direction
+            self.onConfirm = onConfirm
+            let settings: MouseScroll
+            if case .mouseScroll(let scroll) = current {
+                settings = scroll
+            } else {
+                settings = MouseScroll(direction: direction)
+            }
+            _pixels = State(initialValue: settings.pixelsPerTick)
+            _interval = State(initialValue: settings.repeatMs)
+        }
+
+        var body: some View {
+            VStack(alignment: .leading, spacing: 12) {
+                Text(ActionSummary.scrollDisplay(direction)).font(.headline)
+                Text("滚轮作用于鼠标指针所在区域。把指针移到对话记录上即可滚动，输入框可以继续保持焦点。")
+                    .font(.caption).foregroundStyle(.secondary)
+                Stepper("每次滚动 \(pixels) 像素", value: $pixels, in: MouseScroll.pixelRange)
+                Stepper("重复间隔 \(interval) ms", value: $interval, in: MouseScroll.intervalRange)
+                Text("长按槽留空时，短按的滚轮动作也会在按住期间重复。")
+                    .font(.caption).foregroundStyle(.secondary)
+                HStack {
+                    Spacer()
+                    Button("取消") { dismiss() }
+                    Button("确定") {
+                        onConfirm(.mouseScroll(MouseScroll(direction: direction, pixelsPerTick: pixels,
+                                                          repeatMs: interval)))
+                        dismiss()
+                    }
+                    .keyboardShortcut(.defaultAction)
+                }
+            }
+            .padding(Spacing.sheetPadding)
+            .frame(width: 360)
         }
     }
 

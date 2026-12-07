@@ -174,15 +174,17 @@ struct MappingPage: View {
                 }
             }
 
-            // 分组 B：手势（仅 OK；零同按原则——默认配置无同按手势时不展示此组，
-            // 配置里有绑定才显示，高级用户可经 config.json 自配后在此编辑）
-            if key == .ok, binding.gesture?.isEmpty == false {
+            // 仅 OK 支持组合手势。新配置的四个方向均未绑定。
+            if key == .ok {
                 SettingsGroup(title: "手势（按住 OK + 方向键）") {
                     ForEach(Array(zip(["up", "down", "left", "right"],
                                       ["arrow.up", "arrow.down", "arrow.left", "arrow.right"])), id: \.0) { dir, sym in
+                        let globalGesture = model.currentProfile == "global" ? nil
+                            : model.config.profiles["global"]?[RemoteKey.ok.rawValue]?.gesture?[dir]
                         if dir != "up" { RowDivider() }
                         SettingsRow(icon: sym, iconColor: .teal, title: gestureTitle(dir)) {
-                            ActionPicker(action: binding.gesture?[dir]) { new in
+                            ActionPicker(action: binding.gesture?[dir], isGesture: true,
+                                         inheritedGesture: globalGesture == Action.none ? nil : globalGesture) { new in
                                 model.updateBinding(for: key) { b in
                                     var g = b.gesture ?? [:]
                                     if let new { g[dir] = new } else { g.removeValue(forKey: dir) }

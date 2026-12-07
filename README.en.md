@@ -116,6 +116,13 @@ through CoreBluetooth.
 | Voice | Hold to talk → text | — |
 | Power | Display sleep | Toggle mouse mode (D-pad moves pointer, OK = click) |
 
+**Scroll with the volume buttons.** In Key Mapping (按键映射), set Volume + and Volume − under
+Tap (短按) to Mouse Scroll (鼠标滚轮), then choose Up (向上) or Down (向下). Leave Hold (长按)
+empty to scroll continuously until you release the button. Per-app mappings inherit global Hold
+actions when left empty, so clear the global Hold action if one is set.
+Scrolling follows the mouse pointer. Hover over the conversation history to scroll while the
+input box keeps keyboard focus for typing or dictation.
+
 **Lost? Hold the menu key for 1.5s = escape hatch**: no matter which layer you're in or which
 overlay is open, it force-clears all layers, exits App control mode, and closes every overlay,
 returning to the base state (hardcoded fallback, unaffected by config).
@@ -130,6 +137,9 @@ are in [DESIGN.md §3](DESIGN.md) (Chinese).
 
 ![MiRemote settings UI](docs/screenshot-main.png)
 
+The gesture section in the screenshot maps OK + D-pad combinations. All four directions start unassigned.
+Open Key Mapping, select OK, and assign an action to a direction in the gesture section.
+
 _(voice-typing demo GIF to come)_
 
 ## FAQ
@@ -141,6 +151,10 @@ it). It takes about 30 seconds, and **your key settings are preserved** (the con
 unaffected by upgrades). Building from source is the exception: recompiling locally with the
 fixed `MiRemote Dev` cert + fixed bundle id keeps permissions; ad-hoc signing loses them every
 time, which is why `package.sh` fails hard rather than falling back when the cert is missing.
+
+**Doubao only shows automatic detection?** Select Mac microphone in MiRemote Voice settings to keep the remote as your dictation trigger. Choose the Mac microphone in Doubao, or choose it in System Settings → Sound → Input if Doubao follows the system default.
+
+For remote audio, switch the input mode back to Remote Microphone. If MiRemoteV 2ch is installed and listed in Doubao, select it as the virtual audio device in MiRemote Voice settings. Quit and reopen MiRemote, then select the same device in Doubao.
 
 **Why does voice need BlackHole?** The remote mic's audio is first decoded to PCM, which needs a
 virtual audio device to feed the IME as a microphone. After installing
@@ -165,9 +179,9 @@ If someone hands you a `.dmg` or `.zip`:
    closes the window, not the app — choose Quit from the menu-bar icon, then relaunch).
 4. **Every new version asks you to re-authorize once** (~30s, settings preserved) — this is the
    normal security behavior for a non-notarized app; see the FAQ above.
-5. Remote won't connect: hold **Home + Back for 3s** until the indicator blinks to enter pairing,
-   then connect it in System Bluetooth; don't run Xiaomi's official "Remote Assistant" at the same
-   time (it grabs the device).
+5. Remote won't connect: hold **Home + Back for 3s**, then find and connect the remote in System Bluetooth.
+   The indicator may stay dark on some models. Quit Xiaomi's official "Remote Assistant" before
+   pairing and keep it closed while using MiRemote to avoid both apps claiming the remote.
 
 Voice typing additionally needs BlackHole 2ch and the Doubao IME; see the FAQ above.
 

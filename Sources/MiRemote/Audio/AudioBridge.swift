@@ -256,11 +256,11 @@ final class AudioBridge: PCMSink, @unchecked Sendable {
         // S10：先绑定目标输出设备，再读取输出格式——绑定会改变 outputNode 的当前设备，
         // 其采样率随之变化，必须在绑定之后读取才拿到目标设备的真实采样率。
         if let name = deviceName {
-            if let deviceID = CoreAudioDevices.findOutputDevice(namePrefix: name) {
-                try bindOutputDevice(deviceID)
-            } else {
-                NSLog("[AudioBridge] 未找到输出设备 \"\(name)\"，回退系统默认输出")
+            guard let deviceID = CoreAudioDevices.findOutputDevice(namePrefix: name) else {
+                throw NSError(domain: "AudioBridge", code: -3,
+                              userInfo: [NSLocalizedDescriptionKey: "未找到输出设备 \(name)"])
             }
+            try bindOutputDevice(deviceID)
         }
 
         let output = engine.outputNode
@@ -380,6 +380,10 @@ final class WAVSink: PCMSink {
         }
     }
 
+    func streamAborted() {
+        lock.withLock { samples.removeAll(keepingCapacity: true) }
+    }
+
     /// 手写 44 字节 WAV 头 + PCM 数据。
     private static func writeWAV(samples: [Int16], sampleRate: Double, to url: URL) throws {
         let channels: UInt16 = 1
@@ -427,4 +431,5 @@ final class TeeSink: PCMSink {
     func streamStarted(sampleRate: Double) { sinks.forEach { $0.streamStarted(sampleRate: sampleRate) } }
     func write(_ samples: [Int16]) { sinks.forEach { $0.write(samples) } }
     func streamStopped() { sinks.forEach { $0.streamStopped() } }
+    func streamAborted() { sinks.forEach { $0.streamAborted() } }
 }

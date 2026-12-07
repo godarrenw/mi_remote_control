@@ -151,9 +151,21 @@ enum ActionSummary {
             return (dir ?? 1) >= 0 ? "下一个标签页" : "上一个标签页"
         case .focusInput:               return "聚焦输入框"
         case .mouseMode:                return "鼠标模式开关"
+        case .mouseScroll(let scroll):  return scrollDisplay(scroll.direction)
         case .macro(let steps):         return "宏（\(steps.count) 步）"
         case .overlay(let name):        return overlayDisplay(name)
         }
+    }
+
+    static func scrollDisplay(_ direction: MouseScroll.Direction) -> String {
+        direction == .up ? "鼠标滚轮向上" : "鼠标滚轮向下"
+    }
+
+    static func describeGesture(_ action: Action?) -> String {
+        guard let action else { return "无" }
+        if action == .none { return "已禁用" }
+        if !action.canRunAsOKGesture { return "\(describe(action))（手势不支持）" }
+        return describe(action)
     }
 
     /// 浮层名 → 中文显示（与 OverlayCenter.Kind 一致）。
@@ -312,13 +324,16 @@ final class AppModel: ObservableObject {
         applyVoiceMode()
     }
 
-    /// 语音模式 → VoiceBridgeApp 开关（A=切BlackHole+豆包 / B=仅豆包 / off=全关）。
+    /// 语音模式 → VoiceBridgeApp 开关（A=遥控器音频+BlackHole / B=仅触发 / off=全关）。
     func applyVoiceMode() {
         guard let voice = services?.voiceApp else { return }
         switch voiceMode {
-        case .remoteMic: voice.switchInput = true;  voice.doubao = true
-        case .macMic:    voice.switchInput = false; voice.doubao = true
-        case .off:       voice.switchInput = false; voice.doubao = false
+        case .remoteMic:
+            voice.configureVoiceMode(routeRemoteAudio: true, switchInput: true, doubao: true)
+        case .macMic:
+            voice.configureVoiceMode(routeRemoteAudio: false, switchInput: false, doubao: true)
+        case .off:
+            voice.configureVoiceMode(routeRemoteAudio: false, switchInput: false, doubao: false)
         }
     }
 
