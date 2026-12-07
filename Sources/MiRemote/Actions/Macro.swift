@@ -31,7 +31,7 @@ final class MacroEngine: @unchecked Sendable {
     }
 
     /// 触发一段宏（异步，不阻塞调用方）。执行中重入直接忽略。
-    func run(_ steps: [MacroStep], runner: ActionRunning) {
+    func run(_ steps: [MacroStep], runner: ActionRunning, beforeAction: @escaping (Action) -> Void) {
         lock.lock()
         if running {
             lock.unlock()
@@ -41,7 +41,7 @@ final class MacroEngine: @unchecked Sendable {
         running = true
         lock.unlock()
         q.async { [weak self] in
-            MacroEngine.execute(steps, primitives: LiveMacroPrimitives(runner: runner), depth: 0)
+            MacroEngine.execute(steps, primitives: LiveMacroPrimitives(runner: runner, beforeAction: beforeAction), depth: 0)
             guard let self else { return }
             self.lock.lock()
             self.running = false
@@ -74,10 +74,13 @@ final class MacroEngine: @unchecked Sendable {
 /// 生产原语：action 回主线程交给 ActionRunner；text 用 keyboardSetUnicodeString 分段发。
 private struct LiveMacroPrimitives: MacroPrimitives {
     let runner: ActionRunning
+    let beforeAction: (Action) -> Void
 
     func perform(_ action: Action) {
-        // MappingEngine 契约是主线程调 run；宏在后台 queue，回主线程保持一致。
-        DispatchQueue.main.sync { runner.run(action) }
+        DispatchQueue.main.sync {
+            beforeAction(action)
+            runner.run(action)
+        }
     }
 
     func typeText(_ text: String) {

@@ -116,6 +116,13 @@ CoreBluetooth without the system taking it over. See [DESIGN.md](DESIGN.md) (Chi
 | Voice | Hold to talk → text | — |
 | Power | Display sleep | Toggle mouse mode (D-pad moves pointer, OK = click) |
 
+**Scroll with the volume buttons.** In Key Mapping (按键映射), set Volume + and Volume − under
+Tap (短按) to Mouse Scroll (鼠标滚轮), then choose Up (向上) or Down (向下). Leave Hold (长按)
+empty to scroll continuously until you release the button. Per-app mappings inherit global Hold
+actions when left empty, so clear the global Hold action if one is set.
+Scrolling follows the mouse pointer. Hover over the conversation history to scroll while the
+input box keeps keyboard focus for typing or dictation.
+
 **Lost? Hold the menu key for 1.5s = escape hatch**: no matter which layer you're in or which
 overlay is open, it force-clears all layers, exits App control mode, and closes every overlay,
 returning to the base state (hardcoded fallback, unaffected by config).
