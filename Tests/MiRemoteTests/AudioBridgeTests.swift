@@ -78,6 +78,32 @@ struct AudioBridgeTests {
         #expect(driver.pendingChecks.isEmpty)
     }
 
+    @Test(arguments: [384_001.0, 2e18, Double.greatestFiniteMagnitude])
+    func rejectsOversizedSampleRatesAndAllowsAValidStart(sampleRate: Double) throws {
+        let driver = Driver()
+        let bridge = driver.makeBridge()
+        bridge.streamStarted(sampleRate: sampleRate)
+        bridge.write([16384])
+        driver.flushEvents()
+
+        #expect(driver.outputs.isEmpty)
+        #expect(driver.pendingChecks.isEmpty)
+
+        bridge.streamStarted(sampleRate: 384_000)
+        bridge.write([-8192])
+        driver.flushEvents()
+
+        let output = try #require(driver.outputs.first)
+        #expect(output.submit() == [-0.25, 0, 0, 0])
+        bridge.streamStopped()
+        driver.flushEvents()
+        #expect(output.stopRequests == 1)
+        output.running = false
+        driver.advance()
+        #expect(output.disposals == 1)
+        #expect(driver.pendingChecks.isEmpty)
+    }
+
     @Test func waitsForCoreAudioEvenAfterMoreThan160Milliseconds() throws {
         let driver = Driver()
         let bridge = driver.makeBridge()

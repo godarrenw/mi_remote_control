@@ -210,6 +210,8 @@ protocol AudioPlaybackOutput {
 /// 会话及队列操作都在 stateQueue 上执行，音频回调只访问加锁的 ring。
 final class AudioBridge: PCMSink, @unchecked Sendable {
     private static let defaultSampleRate = 16_000.0
+    // 在计算样本数前限制输入采样率，也限制环形缓冲的最大分配量。
+    private static let maximumSampleRate = 384_000.0
     private static let drainTimeoutSeconds = 5
     private static let drainTimeout = DispatchTimeInterval.seconds(drainTimeoutSeconds)
     private let stateQueue: DispatchQueue
@@ -248,8 +250,12 @@ final class AudioBridge: PCMSink, @unchecked Sendable {
     func streamStarted(sampleRate: Double) {
         stateQueue.async { [self] in
             guard !sessionActive else { return }
-            sessionActive = true
             let effectiveRate = sampleRate.isFinite && sampleRate > 0 ? sampleRate : Self.defaultSampleRate
+            guard effectiveRate <= Self.maximumSampleRate else {
+                NSLog("[AudioBridge] 启动失败: 采样率 \(effectiveRate) Hz 超过上限 \(Self.maximumSampleRate) Hz")
+                return
+            }
+            sessionActive = true
             if sourceSampleRate != effectiveRate {
                 if !stopRequested { disposeOutput() }
                 ring.clear(capacity: Self.ringCapacity(sampleRate: effectiveRate))
