@@ -88,6 +88,41 @@ final class KeyInputService: HIDEngineDelegate, @unchecked Sendable {
         case verify(UInt64), install, restore
     }
 
+    final class RepairBatches {
+        private var queued: [(Bool) -> Void] = []
+        private var inFlight: [(Bool) -> Void] = []
+
+        var hasQueued: Bool { !queued.isEmpty }
+
+        func enqueue(_ completion: @escaping (Bool) -> Void) {
+            queued.append(completion)
+        }
+
+        func begin() {
+            // 只让本轮开始前到达的请求使用这次读回。
+            inFlight = queued
+            queued.removeAll()
+        }
+
+        func finish(_ success: Bool) {
+            let callbacks = inFlight
+            inFlight.removeAll()
+            callbacks.forEach { $0(success) }
+        }
+
+        func retry() {
+            queued.insert(contentsOf: inFlight, at: 0)
+            inFlight.removeAll()
+        }
+
+        func cancel() {
+            let callbacks = inFlight + queued
+            inFlight.removeAll()
+            queued.removeAll()
+            callbacks.forEach { $0(false) }
+        }
+    }
+
     private static let retryDelay = DispatchTimeInterval.seconds(5)
     private static let verificationInterval = DispatchTimeInterval.seconds(30)
 
@@ -96,7 +131,7 @@ final class KeyInputService: HIDEngineDelegate, @unchecked Sendable {
     private var mappingRevision: UInt64 = 0
     private var wantsInput = false
     private var retryAfter: DispatchTime = .now()
-    private var repairCallbacks: [(Bool) -> Void] = []
+    private let repairs = RepairBatches()
     private lazy var reader = HIDEngine(delegate: self)
     private var timer: Timer?
     private var running = false
@@ -131,7 +166,7 @@ final class KeyInputService: HIDEngineDelegate, @unchecked Sendable {
         closeInput(reason: "按键服务停止")
         timer?.invalidate()
         timer = nil
-        completeRepairs(false)
+        repairs.cancel()
         // Normal process exit waits for cleanup, including any pending write.
         let restored = mappingQueue.sync { remapper.restore() || remapper.restore() }
         if !restored { log("F21 映射未能恢复，请断开并重新连接蓝牙遥控器") }
@@ -150,7 +185,7 @@ final class KeyInputService: HIDEngineDelegate, @unchecked Sendable {
     }
 
     func repairMapping(completion: @escaping (Bool) -> Void) {
-        repairCallbacks.append(completion)
+        repairs.enqueue(completion)
         refresh()
     }
 
@@ -161,7 +196,7 @@ final class KeyInputService: HIDEngineDelegate, @unchecked Sendable {
 
     private func refresh() {
         guard running else {
-            completeRepairs(false)
+            repairs.cancel()
             return
         }
         if !sleeping, Self.permissionsGranted() {
@@ -183,11 +218,11 @@ final class KeyInputService: HIDEngineDelegate, @unchecked Sendable {
             wantsInput = ready
             closeInput(reason: "按键通道变化")
         }
-        if !ready { completeRepairs(false) }
+        if !ready { repairs.cancel() }
 
         let now = DispatchTime.now()
-        guard !mappingInProgress, now >= retryAfter,
-              now >= nextMappingCheck || !repairCallbacks.isEmpty else { return }
+        guard running, !mappingInProgress, now >= retryAfter,
+              now >= nextMappingCheck || repairs.hasQueued else { return }
         let work: MappingWork
         if !ready {
             work = .restore
@@ -199,6 +234,7 @@ final class KeyInputService: HIDEngineDelegate, @unchecked Sendable {
 
         let revision = mappingRevision
         mappingInProgress = true
+        repairs.begin()
         mappingQueue.async { [self] in
             let success: Bool
             switch work {
@@ -211,13 +247,16 @@ final class KeyInputService: HIDEngineDelegate, @unchecked Sendable {
     }
 
     private func finishMapping(_ work: MappingWork, revision: UInt64, success: Bool) {
-        mappingInProgress = false
+        let obsolete = revision != mappingRevision
+        defer {
+            mappingInProgress = false
+            if running && (obsolete || repairs.hasQueued) { refresh() }
+        }
         guard running else { return }
         let now = DispatchTime.now()
-        guard revision == mappingRevision else {
+        guard !obsolete else {
             if !success { retryAfter = now + Self.retryDelay }
-            completeRepairs(false)
-            refresh()
+            repairs.finish(false)
             return
         }
 
@@ -238,7 +277,7 @@ final class KeyInputService: HIDEngineDelegate, @unchecked Sendable {
 
         if verified {
             nextMappingCheck = now + Self.verificationInterval
-            completeRepairs(true)
+            repairs.finish(true)
             return
         }
 
@@ -250,14 +289,11 @@ final class KeyInputService: HIDEngineDelegate, @unchecked Sendable {
         retryAfter = settled ? now : now + Self.retryDelay
         nextMappingCheck = settled ? now + Self.verificationInterval : retryAfter
         // An explicit repair can wait for a failed verification's rebuild.
-        if case .verify = work, inputReady { return }
-        completeRepairs(false)
-    }
-
-    private func completeRepairs(_ success: Bool) {
-        let callbacks = repairCallbacks
-        repairCallbacks.removeAll()
-        callbacks.forEach { $0(success) }
+        if case .verify = work, inputReady {
+            repairs.retry()
+        } else {
+            repairs.finish(false)
+        }
     }
 
     private func stopReader() {

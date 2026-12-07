@@ -771,31 +771,31 @@ hidutil property --matching '{"VendorID":0x2717,"ProductID":0x32B8}' --get "User
   - 预期日志：睡眠时 `resetInputState（系统睡眠）` 相关日志；唤醒后 `hidutil 映射已重装（系统唤醒）`。
 
 - [ ] **FI-05** 〔实机〕 撤辅助功能再授权（通道自愈）
-  - 注入：运行中在 系统设置 → 隐私与安全性 → 辅助功能 取消勾选 miremote；60 秒后重新勾选。
+  - 注入：用 `.build/miremote --verbose --keys` 启动以观察 `RESET input state` 日志。运行中在 系统设置 → 隐私与安全性 → 辅助功能 取消勾选 miremote；60 秒后重新勾选。
   - 预期行为：撤权后 `KeyInputService.refresh()` 关闭输入入口、停止 IOHID 监听并尝试恢复设备映射；遥控动作停止、在途方向键连发与浮层长按确认被取消、实体键盘持续可用；健康态进入 broken。重新授权后恢复 IOHID 监听、重装并读回 F21 映射，健康态回 healthy。
   - 预期日志：`RESET input state (按键权限失效)` + `健康状态 → 故障：辅助功能权限被撤销（按键映射与豆包触发不可用）`；恢复后 `健康状态 → 健康`。
 
 - [ ] **FI-06** 〔实机〕 撤输入监控再授权
-  - 注入：运行中在 系统设置 → 隐私与安全性 → 输入监控 取消勾选 miremote；等待至少 60 秒（一次健康检查周期）后重新勾选。
+  - 注入：用 `.build/miremote --verbose --keys` 启动以观察 `RESET input state` 日志。运行中在 系统设置 → 隐私与安全性 → 输入监控 取消勾选 miremote；等待至少 60 秒（一次健康检查周期）后重新勾选。
   - 预期行为：撤权后 `KeyInputService.refresh()` 关闭按键输入入口、停止 IOHID 监听并尝试恢复设备映射；遥控器按键不可用、实体键盘不受影响、不崩溃；重新授权后通道恢复。
   - 预期日志：`RESET input state (按键权限失效)` + `健康状态 → ...输入监控权限未授予（遥控器按键不可用）`；恢复后 `健康状态 → 健康`。
 
 - [ ] **FI-07** 〔实机〕 映射被外部清掉（模拟第三方覆写）
-  - 注入：运行中另开终端执行 `hidutil property --matching '{"VendorID":0x2717,"ProductID":0x32B8}' --set '{"UserKeyMapping":[]}'`。
-  - 预期行为：≤30s `KeyInputService` 周期读回校验（`verificationInterval`）发现映射缺失并暂时关闭按键入口；5s 重试延迟（`retryDelay`）后自动恢复所有权并重装 F21 映射，遥控按键恢复（或通过体检页手动点击「重新检查」触发重装）。
+  - 注入：用 `.build/miremote --verbose --keys` 启动以观察 `RESET input state` 日志。运行中另开终端执行 `hidutil property --matching '{"VendorID":0x2717,"ProductID":0x32B8}' --set '{"UserKeyMapping":[]}'`。
+  - 预期行为：`KeyInputService` 的周期读回在约 30 秒内发现映射缺失并暂时关闭按键入口，实际耗时随每秒定时器的调度和读回耗时略有浮动。5 秒重试延迟（`retryDelay`）后自动恢复所有权并重装 F21 映射，遥控按键恢复（或通过体检页手动点击「重新检查」触发重装）。
   - 预期日志：`RESET input state (设备映射未验证)` + `健康状态 → 部分受损：hidutil F21 映射未验证（遥控器按键动作暂停）` → 重试重装成功后 `健康状态 → 健康`。
 
 - [ ] **FI-08** 〔集成〕 --doctor 各故障态输出
   - 注入/预期（每行独立注入后跑 `.build/miremote --doctor`）：
     | 故障态 | 预期输出行 | 退出码 |
     |---|---|---|
-    | 全部正常 | 五项全 `[通过]`/`[提示]`（映射为空时不输出 `UserKeyMapping` 项），末行 `全部检查通过` | 0 |
+    | 全部正常，设备映射为空 | 五项全 `[通过]`/`[提示]`，无 `UserKeyMapping` 项，末行 `全部检查通过` | 0 |
     | kill -9 残留在设备 | `[提示] 遥控器 UserKeyMapping：设备存在映射。若退出后按键异常，请断开并重新连接遥控器`。按 FI-02 验证只读和重连后的恢复 | 0（其他检查通过时） |
     | 辅助功能被撤 | `[需处理] 辅助功能权限：未授权。前往 系统设置…（x-apple.systempreferences:…Privacy_Accessibility）` | 1 |
     | 输入监控被撤 | `[需处理] 输入监控权限：未授权…（…Privacy_ListenEvent）` | 1 |
     | 遥控器断开/没电 | `[需处理] 遥控器连接：未检测到遥控器…（…BluetoothSettings）`；映射状态项显示 `[需处理] 遥控器 UserKeyMapping：未能读取单个遥控器的映射…` | 1 |
     | BlackHole 未装 | `[需处理] BlackHole 声卡驱动：未安装…（https://existential.audio/blackhole/）` | 1 |
-    | 主程序已在运行 | 体检仍可执行。运行中的映射和按键行为不变 | 0（其他检查通过时） |
+    | 主程序运行中，已安装 F21 映射 | 六项，含 `[提示] 遥控器 UserKeyMapping`。体检仍可执行，运行中的映射和按键行为不变 | 0（其他检查通过时） |
 
 - [ ] **FI-09** 〔集成〕 --login-item 三态（CLI 未打包形态）
   - 注入：依次运行 `--login-item status` / `--login-item on` / `--login-item off` / `--login-item bogus`。
