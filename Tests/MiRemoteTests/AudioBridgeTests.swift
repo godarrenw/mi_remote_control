@@ -1,76 +1,279 @@
+import AudioToolbox
+import Dispatch
 import Testing
 @testable import MiRemote
 
 struct AudioBridgeTests {
-    private func readBuffer(_ ring: AudioPlaybackRingBuffer, count: Int) -> (read: Int, samples: [Float]) {
-        var output = [Float](repeating: -1, count: count)
-        let read = output.withUnsafeMutableBufferPointer { ptr in
-            ring.read(into: ptr.baseAddress!, count: count)
-        }
-        return (read, output)
-    }
+    private final class Playback: AudioPlaybackOutput {
+        let ring: AudioPlaybackRingBuffer
+        var running: Bool? = true
+        var stopStatus: OSStatus = noErr
+        var stopRequests = 0
+        var disposals = 0
 
-    @Test func emptyRingBufferIsImmediatelyDrained() {
-        let ring = AudioPlaybackRingBuffer(capacity: 64)
-        #expect(ring.isDrained(requiredSilentReads: AudioBridge.drainSilentBufferCount))
-        _ = readBuffer(ring, count: 8)
-        #expect(ring.isDrained(requiredSilentReads: AudioBridge.drainSilentBufferCount))
-    }
+        init(ring: AudioPlaybackRingBuffer) { self.ring = ring }
 
-    @Test func waitsForPreEnqueuedBuffersAfterRingEmpties() {
-        let ring = AudioPlaybackRingBuffer(capacity: 64)
-        let threshold = AudioBridge.drainSilentBufferCount
-        ring.write([0.5, -0.5, 0.25])
-
-        // Reading out the last audio samples still leaves queued AudioQueue buffers in flight.
-        let first = readBuffer(ring, count: 8)
-        #expect(first.read == 3)
-        #expect(first.samples.prefix(3) == [0.5, -0.5, 0.25])
-        #expect(first.samples.dropFirst(3).allSatisfy { $0 == 0 })
-        #expect(ring.count == 0)
-        #expect(!ring.isDrained(requiredSilentReads: threshold))
-
-        for _ in 0..<(threshold - 1) {
-            let silent = readBuffer(ring, count: 8)
-            #expect(silent.read == 0)
-            #expect(!ring.isDrained(requiredSilentReads: threshold))
+        func stopAfterPlayback() -> OSStatus {
+            stopRequests += 1
+            return stopStatus
         }
 
-        let finalSilent = readBuffer(ring, count: 8)
-        #expect(finalSilent.read == 0)
-        #expect(ring.isDrained(requiredSilentReads: threshold))
+        func isRunning() -> Bool? { running }
+        func dispose() { disposals += 1 }
+
+        func submit(count: Int = 4, enqueue: () -> Void = {}) -> [Float]? {
+            var samples = [Float](repeating: -1, count: count)
+            var submitted = false
+            samples.withUnsafeMutableBufferPointer {
+                ring.submit(into: $0.baseAddress!, count: count) {
+                    submitted = true
+                    enqueue()
+                }
+            }
+            return submitted ? samples : nil
+        }
     }
 
-    @Test func writingNewAudioResetsDrainCounter() {
-        let ring = AudioPlaybackRingBuffer(capacity: 64)
-        let threshold = AudioBridge.drainSilentBufferCount
-        ring.write([0.2])
-        _ = readBuffer(ring, count: 4)
-        for _ in 0..<(threshold - 1) {
-            _ = readBuffer(ring, count: 4)
-        }
-        #expect(!ring.isDrained(requiredSilentReads: threshold))
+    private final class Driver {
+        enum StartError: Error { case unavailable }
 
-        ring.write([0.8])
-        #expect(!ring.isDrained(requiredSilentReads: threshold))
-        _ = readBuffer(ring, count: 4)
-        #expect(!ring.isDrained(requiredSilentReads: threshold))
+        let stateQueue = DispatchQueue(label: "AudioBridgeTests")
+        var clock = DispatchTime.now()
+        var pendingChecks: [@Sendable () -> Void] = []
+        var outputs: [Playback] = []
+        var failToStart = false
 
-        for _ in 0..<threshold {
-            _ = readBuffer(ring, count: 4)
+        func makeBridge() -> AudioBridge {
+            AudioBridge(stateQueue: stateQueue, scheduleDrainCheck: { [self] in pendingChecks.append($0) },
+                        now: { [self] in clock }, makeOutput: { [self] _, ring in
+                if failToStart { throw StartError.unavailable }
+                let output = Playback(ring: ring)
+                outputs.append(output)
+                return output
+            })
         }
-        #expect(ring.isDrained(requiredSilentReads: threshold))
+
+        func flushEvents() { stateQueue.sync {} }
+
+        func advance(by duration: DispatchTimeInterval = .milliseconds(20)) {
+            stateQueue.sync {
+                clock = clock + duration
+                let checks = pendingChecks
+                pendingChecks.removeAll()
+                checks.forEach { $0() }
+            }
+        }
     }
 
-    @Test func clearResetsBufferedAudioAndDrainState() {
-        let ring = AudioPlaybackRingBuffer(capacity: 64)
-        ring.write([0.1, 0.2, 0.3])
-        _ = readBuffer(ring, count: 2)
-        #expect(ring.count == 1)
-        #expect(!ring.isDrained(requiredSilentReads: 1))
+    @Test func emptySessionDisposesWithoutWaiting() throws {
+        let driver = Driver()
+        let bridge = driver.makeBridge()
+        bridge.streamStarted(sampleRate: 16000)
+        bridge.streamStopped()
+        driver.flushEvents()
 
-        ring.clear()
-        #expect(ring.count == 0)
-        #expect(ring.isDrained(requiredSilentReads: AudioBridge.drainSilentBufferCount))
+        let output = try #require(driver.outputs.first)
+        #expect(output.stopRequests == 0)
+        #expect(output.disposals == 1)
+        #expect(driver.pendingChecks.isEmpty)
+    }
+
+    @Test func waitsForCoreAudioEvenAfterMoreThan160Milliseconds() throws {
+        let driver = Driver()
+        let bridge = driver.makeBridge()
+        bridge.streamStarted(sampleRate: 16000)
+        bridge.write([16384, -8192])
+        bridge.streamStopped()
+        driver.flushEvents()
+
+        let output = try #require(driver.outputs.first)
+        #expect(output.stopRequests == 0)
+        #expect(output.submit() == [0.5, -0.25, 0, 0])
+        driver.advance()
+        #expect(output.stopRequests == 1)
+        #expect(output.submit() == nil)
+
+        for _ in 0..<15 { driver.advance() }
+        #expect(output.disposals == 0)
+        output.running = false
+        driver.advance()
+        #expect(output.disposals == 1)
+        #expect(driver.pendingChecks.isEmpty)
+    }
+
+    @Test func waitsForFinalSubmissionBeforeRequestingStop() throws {
+        let driver = Driver()
+        let bridge = driver.makeBridge()
+        bridge.streamStarted(sampleRate: 16000)
+        bridge.write([16384])
+        bridge.streamStopped()
+        driver.flushEvents()
+
+        let output = try #require(driver.outputs.first)
+        let samples = output.submit {
+            driver.advance()
+            #expect(output.stopRequests == 0)
+        }
+        #expect(samples == [0.5, 0, 0, 0])
+        driver.advance()
+        #expect(output.stopRequests == 1)
+        output.running = false
+        driver.advance()
+        #expect(output.disposals == 1)
+    }
+
+    @Test func zeroFrameReopenReusesQueueAndPreservesThePreviousTail() throws {
+        let driver = Driver()
+        let bridge = driver.makeBridge()
+        bridge.streamStarted(sampleRate: 16000)
+        bridge.write([16384, -8192])
+        bridge.streamStopped()
+        bridge.streamStarted(sampleRate: 16000)
+        bridge.streamStopped()
+        driver.flushEvents()
+
+        let output = try #require(driver.outputs.first)
+        #expect(driver.outputs.count == 1)
+        #expect(output.stopRequests == 0)
+        #expect(output.disposals == 0)
+        #expect(output.submit() == [0.5, -0.25, 0, 0])
+        driver.advance()
+        #expect(output.stopRequests == 1)
+        #expect(output.disposals == 0)
+        output.running = false
+        driver.advance()
+        #expect(output.disposals == 1)
+    }
+
+    @Test func zeroFrameReopenDuringCoreAudioStopDoesNotDisposeOrRestartQueueEarly() throws {
+        let driver = Driver()
+        let bridge = driver.makeBridge()
+        bridge.streamStarted(sampleRate: 16000)
+        bridge.write([16384])
+        driver.flushEvents()
+        let output = try #require(driver.outputs.first)
+        #expect(output.submit() == [0.5, 0, 0, 0])
+
+        bridge.streamStopped()
+        bridge.streamStarted(sampleRate: 16000)
+        bridge.streamStopped()
+        driver.flushEvents()
+        driver.advance()
+
+        #expect(driver.outputs.count == 1)
+        #expect(output.stopRequests == 1)
+        #expect(output.disposals == 0)
+        output.running = false
+        driver.advance()
+        #expect(output.disposals == 1)
+        #expect(driver.outputs.count == 1)
+    }
+
+    @Test func newFramesDuringCoreAudioStopPlayAfterPreviousQueueFinishes() throws {
+        let driver = Driver()
+        let bridge = driver.makeBridge()
+        bridge.streamStarted(sampleRate: 16000)
+        bridge.write([16384])
+        driver.flushEvents()
+        let first = try #require(driver.outputs.first)
+        #expect(first.submit() == [0.5, 0, 0, 0])
+
+        bridge.streamStopped()
+        bridge.streamStarted(sampleRate: 16000)
+        bridge.write([-8192])
+        bridge.streamStopped()
+        driver.flushEvents()
+        #expect(first.submit() == nil)
+        #expect(driver.outputs.count == 1)
+
+        first.running = false
+        driver.advance()
+        #expect(first.disposals == 1)
+        #expect(driver.outputs.count == 2)
+        let second = try #require(driver.outputs.last)
+        #expect(second.submit() == [-0.25, 0, 0, 0])
+        driver.advance()
+        #expect(second.stopRequests == 1)
+        second.running = false
+        driver.advance()
+        #expect(second.disposals == 1)
+    }
+
+    @Test(arguments: [true, nil] as [Bool?])
+    func stalledOrUnavailableRunningStatusTimesOut(running: Bool?) throws {
+        let driver = Driver()
+        let bridge = driver.makeBridge()
+        bridge.streamStarted(sampleRate: 16000)
+        bridge.write([16384])
+        driver.flushEvents()
+        let output = try #require(driver.outputs.first)
+        #expect(output.submit() == [0.5, 0, 0, 0])
+
+        output.running = running
+        bridge.streamStopped()
+        driver.flushEvents()
+        driver.advance(by: .seconds(4))
+        #expect(output.disposals == 0)
+        driver.advance(by: .seconds(1))
+        #expect(output.disposals == 1)
+        #expect(driver.pendingChecks.isEmpty)
+    }
+
+    @Test func missingDeviceLeavesNoPendingStopAndAllowsRetry() throws {
+        let driver = Driver()
+        driver.failToStart = true
+        let bridge = driver.makeBridge()
+        bridge.streamStarted(sampleRate: 16000)
+        bridge.write([16384])
+        bridge.streamStopped()
+        driver.flushEvents()
+        #expect(driver.outputs.isEmpty)
+        #expect(driver.pendingChecks.isEmpty)
+
+        driver.failToStart = false
+        bridge.streamStarted(sampleRate: 16000)
+        bridge.streamStopped()
+        driver.flushEvents()
+        let output = try #require(driver.outputs.first)
+        #expect(output.stopRequests == 0)
+        #expect(output.disposals == 1)
+    }
+
+    @Test func missingRenderCallbacksTimeOutAndClearUnplayedSamples() throws {
+        let driver = Driver()
+        let bridge = driver.makeBridge()
+        bridge.streamStarted(sampleRate: 16000)
+        bridge.write([16384])
+        bridge.streamStopped()
+        driver.flushEvents()
+        let first = try #require(driver.outputs.first)
+        driver.advance(by: .seconds(5))
+        #expect(first.stopRequests == 0)
+        #expect(first.disposals == 1)
+
+        bridge.streamStarted(sampleRate: 16000)
+        bridge.streamStopped()
+        driver.flushEvents()
+        let second = try #require(driver.outputs.last)
+        #expect(driver.outputs.count == 2)
+        #expect(second.stopRequests == 0)
+        #expect(second.disposals == 1)
+    }
+
+    @Test func failedStopRequestDisposesQueue() throws {
+        let driver = Driver()
+        let bridge = driver.makeBridge()
+        bridge.streamStarted(sampleRate: 16000)
+        bridge.write([16384])
+        driver.flushEvents()
+        let output = try #require(driver.outputs.first)
+        #expect(output.submit() == [0.5, 0, 0, 0])
+
+        output.stopStatus = -1
+        bridge.streamStopped()
+        driver.flushEvents()
+        #expect(output.stopRequests == 1)
+        #expect(output.disposals == 1)
+        #expect(driver.pendingChecks.isEmpty)
     }
 }
