@@ -1347,6 +1347,17 @@ enum SelfTest {
             expect(sm.begin(config: doubleCfg, nowNs: 1_000_000_000).emission == .doubleTap, "double 完整周期开始发双击")
             expect(sm.end(fallbackConfig: doubleCfg) == .emitAndRestore(.init(config: doubleCfg, emission: .tap)),
                    "double 完整周期结束发单击并恢复输入法")
+            expect(sm.begin(config: doubleCfg, nowNs: 1_180_000_000).emission == .doubleTap,
+                   "double 结束 180ms 后重新按下不被合并")
+            expect(sm.end(fallbackConfig: doubleCfg) == .emitAndRestore(.init(config: doubleCfg, emission: .tap)),
+                   "double 第二次结束仍发单击")
+
+            var tapSM = VoiceTriggerStateMachine()
+            let tapCfg = VoiceTriggerConfig(keyName: "fn", mode: .tap, imeBundlePrefix: "com.bytedance.inputmethod")
+            expect(tapSM.begin(config: tapCfg, nowNs: 2_000_000_000).emission == .tap, "tap 首按开始发单击")
+            expect(tapSM.end(fallbackConfig: tapCfg) == .none, "tap 首按松开不提前恢复输入法")
+            expect(tapSM.begin(config: tapCfg, nowNs: 2_500_000_000).emission == .tap, "tap 次按结束发单击")
+            expect(tapSM.end(fallbackConfig: tapCfg) == .restoreOnly(tapCfg), "tap 次按结束后才恢复输入法")
         }
 
         print(failures == 0 ? "SELF-TEST PASS" : "SELF-TEST FAIL (\(failures))")

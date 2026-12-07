@@ -66,7 +66,7 @@ enum VoiceTriggerPlan {
         case .tap:
             return shouldCoalesce(nsSinceLastClick) ? .none : .tap
         case .double:
-            return (sessionActive || shouldCoalesce(nsSinceLastClick)) ? .none : .doubleTap
+            return sessionActive ? .none : .doubleTap
         }
     }
 
@@ -114,10 +114,17 @@ struct VoiceTriggerStateMachine {
         case none
     }
 
+    struct LastTap: Equatable {
+        let config: VoiceTriggerConfig
+        let atNs: UInt64
+    }
+
     private(set) var isDown = false
     private(set) var doubleSessionActive = false
+    private(set) var tapRecordingConfig: VoiceTriggerConfig?
+    private(set) var tapPendingRestoreConfig: VoiceTriggerConfig?
     private(set) var sessionConfig: VoiceTriggerConfig?
-    private(set) var lastClickAtNs: UInt64?
+    private(set) var lastTap: LastTap?
 
     mutating func begin(config cfg: VoiceTriggerConfig, nowNs: UInt64) -> BeginResult {
         var cleanup: Action?
@@ -131,12 +138,20 @@ struct VoiceTriggerStateMachine {
             sessionConfig = nil
         }
 
+        let sinceLast: UInt64? = if cfg.mode == .tap, let last = lastTap, last.config == cfg {
+            nowNs >= last.atNs ? nowNs - last.atNs : 0
+        } else {
+            nil
+        }
         let active = isSessionActive(for: cfg.mode)
-        let sinceLast = lastClickAtNs.map { nowNs >= $0 ? nowNs - $0 : 0 }
         let emission = VoiceTriggerPlan.begin(mode: cfg.mode, sessionActive: active, nsSinceLastClick: sinceLast)
         guard emission != .none else {
-            if cfg.mode != .hold && !active { sessionConfig = cfg }
             return BeginResult(cleanupBeforeStart: cleanup, emission: .none)
+        }
+
+        if cfg.mode != .tap || (tapRecordingConfig != nil && tapRecordingConfig != cfg) {
+            tapRecordingConfig = nil
+            tapPendingRestoreConfig = nil
         }
 
         sessionConfig = cfg
@@ -144,10 +159,16 @@ struct VoiceTriggerStateMachine {
         case .keyDown:
             isDown = true
         case .tap:
-            lastClickAtNs = nowNs
+            lastTap = LastTap(config: cfg, atNs: nowNs)
+            if tapRecordingConfig == nil {
+                tapRecordingConfig = cfg
+                tapPendingRestoreConfig = nil
+            } else {
+                tapRecordingConfig = nil
+                tapPendingRestoreConfig = cfg
+            }
         case .doubleTap:
             doubleSessionActive = true
-            lastClickAtNs = nowNs
         default:
             break
         }
@@ -155,7 +176,6 @@ struct VoiceTriggerStateMachine {
     }
 
     mutating func end(fallbackConfig: VoiceTriggerConfig) -> EndDecision {
-        let hadSession = sessionConfig != nil
         let cfg = sessionConfig ?? fallbackConfig
         let active = isSessionActive(for: cfg.mode)
         switch VoiceTriggerPlan.end(mode: cfg.mode, sessionActive: active) {
@@ -166,9 +186,12 @@ struct VoiceTriggerStateMachine {
             sessionConfig = nil
             return .emitAndRestore(Action(config: cfg, emission: .tap))
         case .none:
-            guard cfg.mode != .hold, hadSession else { return .none }
+            guard cfg.mode == .tap, tapRecordingConfig == nil, let restoreCfg = tapPendingRestoreConfig else {
+                return .none
+            }
+            tapPendingRestoreConfig = nil
             sessionConfig = nil
-            return .restoreOnly(cfg)
+            return .restoreOnly(restoreCfg)
         default:
             return .none
         }
@@ -191,7 +214,10 @@ struct VoiceTriggerStateMachine {
         let cfg = sessionConfig ?? fallbackConfig
         isDown = false
         doubleSessionActive = false
+        tapRecordingConfig = nil
+        tapPendingRestoreConfig = nil
         sessionConfig = nil
+        lastTap = nil
         return emission == .none ? nil : Action(config: cfg, emission: emission)
     }
 
@@ -332,7 +358,6 @@ enum VoiceTrigger {
     static func begin(config newConfig: VoiceTriggerConfig? = nil) {
         queue.async {
             let cfg = newConfig ?? config
-            restoreGeneration &+= 1          // 作废前一会话在途的 IME 延迟恢复
             releaseWork?.cancel()
             releaseWork = nil
             config = cfg
@@ -342,10 +367,11 @@ enum VoiceTrigger {
                 emit(cleanup.emission, config: cleanup.config)
             }
             guard result.emission != .none else { return }
+            restoreGeneration &+= 1          // 仅在真正启动新动作时作废前一会话在途的 IME 延迟恢复
             switchIMEIfNeeded(cfg)
             emit(result.emission, config: cfg)
             if result.emission == .keyDown {
-                downAtNs = now
+                downAtNs = DispatchTime.now().uptimeNanoseconds
             }
         }
     }
