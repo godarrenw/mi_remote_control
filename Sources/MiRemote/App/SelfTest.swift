@@ -1,3 +1,4 @@
+import AppKit
 import Foundation
 import CoreBluetooth
 import CoreGraphics
@@ -439,6 +440,59 @@ enum SelfTest {
         expect(SkyLightFocus.loadSymbols(open: { _ in nil }) == nil
                && !SkyLightFocus.focus(pid: 1, windowID: 1, symbols: nil),
                "SkyLightFocus 符号缺失时静默降级")
+        expect(SkyLightSpaces.loadSymbols(open: { _ in nil }) == nil
+               && SkyLightSpaces.placement(of: 1, symbols: nil) == nil,
+               "SkyLightSpaces 符号缺失时安全降级")
+        do {
+            // 跨 Space 感知的已关闭标签过滤：同 Space 幽灵丢弃，活隐藏标签/其他 Space 同名窗/独立无标签窗全部保留
+            typealias W = WindowSwitcher.WindowInfo
+            typealias Tabbed = WindowSwitcher.TabbedAXWindow
+            let tabbed = Tabbed(windowID: 5271, tabTitles: ["A", "B", "C"])
+            let wins = [
+                W(pid: 1, windowID: 5271, title: "B"),
+                W(pid: 1, windowID: 4063, title: "C"),
+                W(pid: 1, windowID: 2987, title: "C"),
+                W(pid: 1, windowID: 584, title: "A"),
+                W(pid: 1, windowID: 999, title: "zombie"),
+                W(pid: 1, windowID: 7001, title: "A"),
+                W(pid: 1, windowID: 8001, title: "A"),
+            ]
+            let placements: [CGWindowID: WindowSpacePlacement] = [
+                4063: .noSpace,
+                2987: .noSpace,
+                584: .noSpace,
+                999: .noSpace,
+                7001: .otherSpace,
+            ]
+            let kept = WindowSwitcher.filterGroupWindows(
+                wins,
+                axWindowIDs: [5271, 8001],
+                tabbedWindows: [tabbed],
+                onScreenIDs: [5271, 8001],
+                spacePlacements: placements,
+                hasWindowIDAPI: true,
+                hasSpaceAPI: true
+            ).map(\.windowID)
+            expect(kept == [5271, 4063, 584, 7001, 8001],
+                   "同 Space 已关闭原生标签幽灵过滤且保留跨 Space/独立同名窗")
+            expect(WindowSwitcher.filterGroupWindows(
+                wins, axWindowIDs: [5271], tabbedWindows: [], onScreenIDs: [5271],
+                spacePlacements: placements, hasWindowIDAPI: true, hasSpaceAPI: true
+            ).map(\.windowID) == wins.map(\.windowID), "无原生标签栏窗口完整保留")
+            expect(WindowSwitcher.filterGroupWindows(
+                wins, axWindowIDs: [5271], tabbedWindows: [tabbed], onScreenIDs: [5271],
+                spacePlacements: placements, hasWindowIDAPI: true, hasSpaceAPI: false
+            ).map(\.windowID) == wins.map(\.windowID), "Space API 不可用时保守保留全部窗口")
+            expect(WindowSwitcher.filterGroupWindows(
+                [W(pid: 1, windowID: 5271, title: "~/Code — zsh"), W(pid: 1, windowID: 584, title: "~/Docs — zsh")],
+                axWindowIDs: [5271],
+                tabbedWindows: [Tabbed(windowID: 5271, tabTitles: ["~/Code", "~/Docs"])],
+                onScreenIDs: [5271],
+                spacePlacements: [584: .noSpace],
+                hasWindowIDAPI: true,
+                hasSpaceAPI: true
+            ).map(\.windowID) == [5271, 584], "标题格式与标签不一致时不误删隐藏标签")
+        }
         expect(WindowMRU.selfCheck(), "WindowMRU 压栈/清理自测")
         do {
             // 分组：MRU 序 [G1, Chrome, G2, G3, Feishu] → 同 App 紧挨：[G1, G2, G3, Chrome, Feishu]；
@@ -454,6 +508,15 @@ enum SelfTest {
             expect(WindowSwitcher.defaultSelection(grouped: grouped, mruOrdered: [mru[0]]) == 1, "无 MRU 信息退回 1")
         }
         expect(WindowThumbnailCache.selfCheck(), "缩略图新鲜度/尺寸自测")
+        MainActor.assumeIsolated {
+            var allowed = true
+            let cache = WindowThumbnailCache(hasCapturePermission: { allowed })
+            cache.storeForTesting(NSImage(size: NSSize(width: 10, height: 10)), for: 77)
+            allowed = false
+            var invalidated = false
+            _ = cache.capture([77], onImage: { _, _ in }, onInvalidate: { invalidated = true })
+            expect(invalidated && cache.images(for: [77]).isEmpty, "缩略图权限撤回同步触发失效回调并清空缓存")
+        }
 
         // Presets-1. 所有预设的每个 KeyBinding 能被 JSONEncoder/Decoder 无损往返
         do {

@@ -12,13 +12,47 @@ final class WindowThumbnailCache {
     /// 缓存新鲜期：短于此不重抓（连续开关选择器不反复截图）。
     nonisolated static let freshness: TimeInterval = 2
 
+    /// 单窗异步抓图单元（便于测试注入，隔离 ScreenCaptureKit 运行时依赖）。
+    struct CaptureWindow: Sendable {
+        let id: CGWindowID
+        let capture: @Sendable () async -> CGImage?
+    }
+
+    typealias WindowListLoader = @Sendable ([CGWindowID]) async throws -> [CaptureWindow]
+
     private struct Entry { let image: NSImage; let at: Date }
     private let hasCapturePermission: () -> Bool
+    private let loadWindows: WindowListLoader
     private var cache: [CGWindowID: Entry] = [:]
     private var generation = 0
 
-    init(hasCapturePermission: @escaping () -> Bool = { CGPreflightScreenCaptureAccess() }) {
+    init(
+        hasCapturePermission: @escaping () -> Bool = { CGPreflightScreenCaptureAccess() },
+        loadWindows: WindowListLoader? = nil
+    ) {
         self.hasCapturePermission = hasCapturePermission
+        self.loadWindows = loadWindows ?? { try await WindowThumbnailCache.defaultLoadWindows(for: $0) }
+    }
+
+    private nonisolated static func defaultLoadWindows(for wanted: [CGWindowID]) async throws -> [CaptureWindow] {
+        let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: false)
+        let byID = Dictionary(content.windows.map { ($0.windowID, $0) },
+                              uniquingKeysWith: { first, _ in first })
+        return wanted.compactMap { id in
+            guard let scWindow = byID[id] else { return nil }
+            let (w, h) = Self.outputSize(for: scWindow.frame)
+            return CaptureWindow(id: id) {
+                let filter = SCContentFilter(desktopIndependentWindow: scWindow)
+                let cfg = SCStreamConfiguration()
+                cfg.width = w
+                cfg.height = h
+                cfg.showsCursor = false
+                cfg.scalesToFit = true
+                cfg.ignoreShadowsSingleWindow = true
+                cfg.ignoreGlobalClipSingleWindow = true
+                return try? await SCScreenshotManager.captureImage(contentFilter: filter, configuration: cfg)
+            }
+        }
     }
 
     /// 供测试预置缓存条目，以验证权限撤销时缓存会立即清空。
@@ -72,49 +106,70 @@ final class WindowThumbnailCache {
         cache = cache.filter { existing.contains($0.key) }
     }
 
-    /// 异步抓取；每抓到一张回调一次（主线程）。再次调用会让上一轮的迟到结果作废。
-    func capture(_ ids: [CGWindowID], onImage: @escaping (CGWindowID, NSImage) -> Void) {
+    /// 异步抓取；每抓到一张回调一次（主线程）。再次调用会让上一轮的迟到结果作废；
+    /// 若权限被撤回或窗口列表获取失败，在清缓存的同时通过 `onInvalidate` 通知界面同步清图。
+    @discardableResult
+    func capture(
+        _ ids: [CGWindowID],
+        onImage: @escaping (CGWindowID, NSImage) -> Void,
+        onInvalidate: @escaping () -> Void = {}
+    ) -> Task<Void, Never>? {
         generation += 1
         let gen = generation
         guard hasCapturePermission() else {
             cache.removeAll()
-            return
+            onInvalidate()
+            return nil
         }
         let cachedAt = cache.mapValues { $0.at }
         let wanted = Self.stale(ids, cachedAt: cachedAt, now: Date())
-        guard !wanted.isEmpty else { return }
-        Task { @MainActor in
-            guard let content = try? await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: false)
-            else {
+        guard !wanted.isEmpty else { return nil }
+        let loader = loadWindows
+        return Task { @MainActor in
+            let targets: [CaptureWindow]
+            do {
+                targets = try await loader(wanted)
+            } catch {
+                // 过期轮次的失败不得清掉新一轮刚建立的缓存或界面缩略图
+                guard gen == self.generation else {
+                    if !self.hasCapturePermission() { self.cache.removeAll() }
+                    return
+                }
                 self.cache.removeAll()
                 log("缩略图：SCShareableContent 不可用（屏幕录制权限？）")
+                onInvalidate()
                 return
             }
-            guard gen == self.generation, self.hasCapturePermission() else {
+            guard gen == self.generation else {
                 if !self.hasCapturePermission() { self.cache.removeAll() }
                 return
             }
-            let byID = Dictionary(content.windows.map { ($0.windowID, $0) },
-                                  uniquingKeysWith: { first, _ in first })
+            guard self.hasCapturePermission() else {
+                self.cache.removeAll()
+                onInvalidate()
+                return
+            }
             await withTaskGroup(of: (CGWindowID, CGImage?).self) { group in
-                for id in wanted {
-                    guard let scWindow = byID[id] else { continue }
-                    let (w, h) = Self.outputSize(for: scWindow.frame)
+                for target in targets {
                     group.addTask {
-                        let filter = SCContentFilter(desktopIndependentWindow: scWindow)
-                        let cfg = SCStreamConfiguration()
-                        cfg.width = w
-                        cfg.height = h
-                        cfg.showsCursor = false
-                        cfg.scalesToFit = true
-                        cfg.ignoreShadowsSingleWindow = true
-                        cfg.ignoreGlobalClipSingleWindow = true
-                        let img = try? await SCScreenshotManager.captureImage(contentFilter: filter, configuration: cfg)
-                        return (id, img)
+                        let img = await target.capture()
+                        return (target.id, img)
                     }
                 }
                 for await (id, cg) in group {
-                    guard gen == self.generation, let cg else { continue }
+                    guard gen == self.generation else {
+                        if !self.hasCapturePermission() { self.cache.removeAll() }
+                        group.cancelAll()
+                        return
+                    }
+                    // 在解包单张图片前检查权限，防止并发撤权导致后续窗口返回 nil 时遗留旧缩略图
+                    guard self.hasCapturePermission() else {
+                        self.cache.removeAll()
+                        onInvalidate()
+                        group.cancelAll()
+                        return
+                    }
+                    guard let cg else { continue }
                     let image = NSImage(cgImage: cg, size: NSSize(width: cg.width, height: cg.height))
                     self.cache[id] = Entry(image: image, at: Date())
                     onImage(id, image)

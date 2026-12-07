@@ -139,6 +139,47 @@ enum WindowPickerFlow {
 
 }
 
+/// 隔离管理选择器已发布缩略图与底层缓存之间的轮次同步，避免异步失败或旧轮次回调污染界面。
+@MainActor
+final class PickerThumbnailController {
+    private let cache: WindowThumbnailCache
+    private var generation = 0
+    private var active = false
+
+    init(cache: WindowThumbnailCache? = nil) {
+        self.cache = cache ?? WindowThumbnailCache()
+    }
+
+    func prune(keeping existing: Set<CGWindowID>) {
+        cache.prune(keeping: existing)
+    }
+
+    func deactivate() {
+        active = false
+        generation &+= 1
+        cache.cancel()
+    }
+
+    @discardableResult
+    func reload(ids: [CGWindowID], into state: OverlayUIState) -> Task<Void, Never>? {
+        active = true
+        generation &+= 1
+        let gen = generation
+        state.pickerThumbnails = cache.images(for: ids)
+        return cache.capture(
+            ids,
+            onImage: { [weak self, weak state] id, image in
+                guard let self, let state, self.active, self.generation == gen else { return }
+                state.pickerThumbnails[id] = image
+            },
+            onInvalidate: { [weak self, weak state] in
+                guard let self, let state, self.active, self.generation == gen else { return }
+                state.pickerThumbnails.removeAll()
+            }
+        )
+    }
+}
+
 // MARK: - 浮层中心
 
 @MainActor
@@ -165,7 +206,7 @@ final class OverlayCenter {
     private var pickerEntries: [WindowSwitcher.PickerEntry] = []
     private var pickerIndex = 0
     private var pickerCurrentAppOnly = false
-    private let thumbnails = WindowThumbnailCache()
+    private let thumbnails = PickerThumbnailController()
     // 系统功能菜单状态
     private var menuIndex = 0
     // App 轮盘状态（停留式，DESIGN §3.1b：TV 长按弹出后松手停留，3s 无操作自动关）
@@ -257,7 +298,7 @@ final class OverlayCenter {
         overlayIdleTimer = nil
         stopRepeat()
         cancelConfirm(refresh: false)
-        thumbnails.cancel()
+        thumbnails.deactivate()
         // 消失过渡：SwiftUI 侧 kind→nil 驱动缩放淡出，动画结束后仅 orderOut（面板常驻不销毁）
         withAnimation(Motion.overlay) { uiState.kind = nil }
         let closing = panel
@@ -509,13 +550,9 @@ final class OverlayCenter {
                                                   frontPid: frontApp?.processIdentifier)
         pickerEntries = picked.entries
         pickerIndex = picked.selected
-        // 缩略图：先用缓存铺首帧，再异步抓新图逐张刷新
+        // 缩略图：先用缓存铺首帧，再异步抓新图逐张刷新；若取窗失败或撤权则同步清掉界面副本
         let ids = pickerEntries.map(\.window.windowID)
-        uiState.pickerThumbnails = thumbnails.images(for: ids)
-        thumbnails.capture(ids) { [weak self] id, image in
-            guard let self, self.active == .windowPicker else { return }
-            self.uiState.pickerThumbnails[id] = image
-        }
+        thumbnails.reload(ids: ids, into: uiState)
     }
 
     // MARK: 面板（持久 HostingView：视图树只建一次，之后全部走 sync() 状态驱动）
