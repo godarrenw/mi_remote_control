@@ -1284,6 +1284,28 @@ enum SelfTest {
                    "中断语音流保留上一段完整 WAV")
         }
 
+        // AudioPlaybackRingBuffer：即使缓冲刚被读空，仍需等预提交的静音周期走完才算排空
+        do {
+            let ring = AudioPlaybackRingBuffer(capacity: 128)
+            expect(ring.isDrained(requiredSilentReads: AudioBridge.drainSilentBufferCount),
+                   "空缓冲无需额外静音轮次即可停机")
+            ring.write([0.25, -0.25])
+            var out = [Float](repeating: 0, count: 4)
+            let read = out.withUnsafeMutableBufferPointer { buf in
+                ring.read(into: buf.baseAddress!, count: 4)
+            }
+            expect(read == 2 && ring.count == 0
+                   && !ring.isDrained(requiredSilentReads: AudioBridge.drainSilentBufferCount),
+                   "读空有效音频后仍需等待预提交 AudioQueue 缓冲排空")
+            for _ in 0..<AudioBridge.drainSilentBufferCount {
+                out.withUnsafeMutableBufferPointer { buf in
+                    _ = ring.read(into: buf.baseAddress!, count: 4)
+                }
+            }
+            expect(ring.isDrained(requiredSilentReads: AudioBridge.drainSilentBufferCount),
+                   "经历足够静音回调后判定尾音排空")
+        }
+
         print(failures == 0 ? "SELF-TEST PASS" : "SELF-TEST FAIL (\(failures))")
         return failures == 0 ? 0 : 1
     }
