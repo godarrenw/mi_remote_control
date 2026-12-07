@@ -390,9 +390,11 @@ final class OverlayCenter {
         case .ok:
             if pickerEntries.indices.contains(pickerIndex) {
                 let target = pickerEntries[pickerIndex].window
+                let keyMapper = services?.keyMapper
                 close()
-                services?.keyMapper?.windowMRU.touch(target.windowID)
-                WindowSwitcher.activate(target)
+                WindowSwitcher.activate(target) { [weak keyMapper] in
+                    keyMapper?.windowMRU.touch(target.windowID)
+                }
             } else {
                 close()
             }

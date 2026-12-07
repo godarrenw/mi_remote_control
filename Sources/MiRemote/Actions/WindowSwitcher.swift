@@ -126,28 +126,6 @@ enum WindowSwitcher {
         for k in kids { collectTabButtons(k, depth: depth + 1, into: &out) }
     }
 
-    /// 分组窗口过滤纯逻辑：仅在私有 ID API 可用、当前 App 暴露了 AX 窗口且存在原生标签栏时过滤幽灵窗口，
-    /// 保证无 AX 权限、无私有符号或无原生标签页（跨 Space 多窗）场景下不误删任何有效窗口。
-    static func filterGroupWindows(_ group: [WindowInfo], axWindowIDs: Set<CGWindowID>,
-                                   tabTitles: [String], hasWindowIDAPI: Bool) -> [WindowInfo] {
-        guard hasWindowIDAPI, !axWindowIDs.isEmpty, !tabTitles.isEmpty else { return group }
-        if group.allSatisfy({ axWindowIDs.contains($0.windowID) }) { return group }
-        return filterHiddenByTabs(group, axWindowIDs: axWindowIDs, tabTitles: tabTitles)
-    }
-    /// 只按「同标题标签按钮数 − 同标题可见 AX 窗口数」放行，多出来的按 z 序丢弃。
-    static func filterHiddenByTabs(_ wins: [WindowInfo], axWindowIDs: Set<CGWindowID>,
-                                   tabTitles: [String]) -> [WindowInfo] {
-        var quota: [String: Int] = [:]
-        for t in tabTitles { quota[t, default: 0] += 1 }
-        for w in wins where axWindowIDs.contains(w.windowID) { quota[w.title, default: 0] -= 1 }
-        return wins.filter { w in
-            if axWindowIDs.contains(w.windowID) { return true }
-            guard let q = quota[w.title], q > 0 else { return false }
-            quota[w.title] = q - 1
-            return true
-        }
-    }
-
     /// 按 App 分组纯逻辑（自测覆盖）：输入已按 MRU 排好的列表，输出同 pid 的窗口紧挨着，
     /// App 之间按各自首个（=最近使用）窗口的先后排。同 App 三个窗口不再被别的 App 穿插。
     static func groupByApp(_ ordered: [WindowInfo]) -> [WindowInfo] {
@@ -233,16 +211,41 @@ enum WindowSwitcher {
 
     // MARK: - 执行入口
 
-    /// 窗口级 MRU 数据源（KeyMapperApp 启动时注入 `WindowMRU.snapshot`）；未注入时退回 z 序。
-    private static let mruProviderLock = OSAllocatedUnfairLock<(() -> [CGWindowID])?>(initialState: nil)
-    private static let pressGeneration = OSAllocatedUnfairLock<UInt64>(initialState: 0)
+    private struct MRUProviderBox {
+        let owner: UUID
+        let provider: () -> [CGWindowID]
+    }
 
-    static func setMRUProvider(_ provider: (() -> [CGWindowID])?) {
-        mruProviderLock.withLock { $0 = provider }
+    /// 窗口级 MRU 数据源（KeyMapperApp 启动时注入 `WindowMRU.snapshot`）；未注入时退回 z 序。
+    private static let mruProviderLock = OSAllocatedUnfairLock<MRUProviderBox?>(initialState: nil)
+    private static let activationGeneration = OSAllocatedUnfairLock<UInt64>(initialState: 0)
+
+    @discardableResult
+    static func setMRUProvider(owner: UUID = UUID(), _ provider: @escaping () -> [CGWindowID]) -> UUID {
+        mruProviderLock.withLock { $0 = MRUProviderBox(owner: owner, provider: provider) }
+        return owner
+    }
+
+    static func clearMRUProvider(owner: UUID) {
+        mruProviderLock.withLock {
+            if $0?.owner == owner { $0 = nil }
+        }
     }
 
     static func currentMRU() -> [CGWindowID] {
-        mruProviderLock.withLock { $0?() } ?? []
+        mruProviderLock.withLock { $0?.provider() } ?? []
+    }
+
+    @discardableResult
+    static func beginActivationGeneration() -> UInt64 {
+        activationGeneration.withLock {
+            $0 &+= 1
+            return $0
+        }
+    }
+
+    static func isCurrentActivationGeneration(_ generation: UInt64) -> Bool {
+        activationGeneration.withLock { $0 == generation }
     }
 
     static func cycle(scope: String) {
@@ -251,6 +254,7 @@ enum WindowSwitcher {
 
     /// 同 app 窗口循环：AX 枚举窗口 → 当前 focused 的下一个 → raise。失败降级 activate。
     private static func cycleApp() {
+        _ = beginActivationGeneration()
         guard let app = NSWorkspace.shared.frontmostApplication else { return }
         let axApp = AXUIElementCreateApplication(app.processIdentifier)
         var winsRef: CFTypeRef?
@@ -270,11 +274,13 @@ enum WindowSwitcher {
 
     /// 全局 MRU 循环：z 序第二个（≈上一个用过的）窗口所属 app 前置 + 按 ID/标签/SkyLight 精确定位。
     private static func cycleGlobal() {
+        let gen = beginActivationGeneration()
         let ordered = orderByMRU(allWindows(), mru: currentMRU())
         guard let target = pickGlobalTarget(ordered),
               let app = NSRunningApplication(processIdentifier: target.pid) else { return }
         activateApplication(app) { activeApp in
-            raiseMatchingWindow(target, app: activeApp)
+            guard isCurrentActivationGeneration(gen) else { return }
+            raiseMatchingWindow(target, app: activeApp, generation: gen, onFocused: nil)
         }
     }
 
@@ -298,7 +304,7 @@ enum WindowSwitcher {
     /// - false：当前用户会话的所有 App 窗口，跨全部 Space/桌面。
     /// 返回 (条目, 默认选中下标)。条目按 App 分组、App 按最近使用排；默认选中=上一个用过的窗口。
     static func pickerEntries(currentAppOnly: Bool, frontPid: pid_t?) -> (entries: [PickerEntry], selected: Int) {
-        let mruOrdered = orderByMRU(dropGhosts(allWindows()), mru: currentMRU())
+        let mruOrdered = orderByMRU(allWindows(), mru: currentMRU())
             .filter { !currentAppOnly || $0.pid == frontPid }
         let grouped = groupByApp(mruOrdered)
         let entries: [PickerEntry] = grouped.compactMap { info in
@@ -311,45 +317,13 @@ enum WindowSwitcher {
         return (entries, defaultSelection(grouped: kept, mruOrdered: mruOrdered.filter { w in kept.contains { $0.windowID == w.windowID } }))
     }
 
-    /// 按 App 过滤幽灵条目：只对「存在 AX 列表之外窗口且支持原生标签栏」的 App 才过滤。
-    static func dropGhosts(_ wins: [WindowInfo]) -> [WindowInfo] {
-        guard PrivateAXWindow.available else { return wins }
-        var byPid: [pid_t: [WindowInfo]] = [:]
-        var order: [pid_t] = []
-        for w in wins {
-            if byPid[w.pid] == nil { order.append(w.pid) }
-            byPid[w.pid, default: []].append(w)
-        }
-        var keep = Set<CGWindowID>()
-        for pid in order {
-            let group = byPid[pid]!
-            let axIDs = Set(axWindowIDs(pid: pid))
-            if axIDs.isEmpty || group.allSatisfy({ axIDs.contains($0.windowID) }) {
-                group.forEach { keep.insert($0.windowID) }
-                continue
-            }
-            let titles = tabButtons(pid: pid).map(\.title)
-            filterGroupWindows(group, axWindowIDs: axIDs, tabTitles: titles, hasWindowIDAPI: true)
-                .forEach { keep.insert($0.windowID) }
-        }
-        return wins.filter { keep.contains($0.windowID) }
-    }
-
-    /// App 当前暴露的 AX 窗口 ID 集合（其他 Space / 隐藏标签页不在内）。
-    static func axWindowIDs(pid: pid_t) -> [CGWindowID] {
-        let axApp = AXUIElementCreateApplication(pid)
-        AXUIElementSetMessagingTimeout(axApp, 0.3)
-        var winsRef: CFTypeRef?
-        guard AXUIElementCopyAttributeValue(axApp, kAXWindowsAttribute as CFString, &winsRef) == .success,
-              let wins = winsRef as? [AXUIElement] else { return [] }
-        return wins.compactMap(windowID(of:))
-    }
-
-    /// 激活指定窗口：app 前置 + 按标题 AXRaise 精确定位（复用全局切换的成熟逻辑）。
-    static func activate(_ target: WindowInfo) {
+    /// 激活指定窗口：app 前置 + 按 ID/标题/标签精确定位（复用全局切换的成熟逻辑）。
+    static func activate(_ target: WindowInfo, onFocused: (() -> Void)? = nil) {
+        let gen = beginActivationGeneration()
         guard let app = NSRunningApplication(processIdentifier: target.pid) else { return }
         activateApplication(app) { activeApp in
-            raiseMatchingWindow(target, app: activeApp)
+            guard isCurrentActivationGeneration(gen) else { return }
+            raiseMatchingWindow(target, app: activeApp, generation: gen, onFocused: onFocused)
         }
     }
 
@@ -385,7 +359,9 @@ enum WindowSwitcher {
     ///   ② 命不中 → 先按标题匹配 AXTabGroup 标签按钮逐个 AXPress 并核对焦点窗口 ID（防同名可见窗截胡隐藏标签）；
     ///   ③ 仅当 AX 窗口拿不到 windowID（私有符号缺失）时再按标题兜底；
     ///   ④ 仍不中（其他 Space 的窗口，AX 不可见）→ SkyLight 按窗口 ID 置前（best-effort）。
-    private static func raiseMatchingWindow(_ target: WindowInfo, app: NSRunningApplication) {
+    private static func raiseMatchingWindow(_ target: WindowInfo, app: NSRunningApplication,
+                                            generation: UInt64, onFocused: (() -> Void)?) {
+        guard isCurrentActivationGeneration(generation) else { return }
         let axApp = AXUIElementCreateApplication(app.processIdentifier)
         AXUIElementSetMessagingTimeout(axApp, 0.3)
         var winsRef: CFTypeRef?
@@ -405,45 +381,63 @@ enum WindowSwitcher {
             )
         }
         if let exact = candidates.first(where: { $0.windowID == target.windowID }) {
-            focusAXWindow(wins[exact.index])
+            if focusAXWindow(wins[exact.index]) { onFocused?() }
             return
         }
 
         let tabs = target.title.isEmpty ? [] : tabButtons(pid: app.processIdentifier)
         switch planActivation(target: target, axWindows: candidates, tabButtonTitles: tabs.map(\.title)) {
         case .raiseAXWindow(let index):
-            focusAXWindow(wins[index])
+            if focusAXWindow(wins[index]) { onFocused?() }
         case .pressTabs(let indices, let fallbackAXIndex):
-            let gen = pressGeneration.withLock { $0 &+= 1; return $0 }
             let elements = indices.map { tabs[$0].element }
-            pressTabs(elements, target: target, pid: app.processIdentifier, generation: gen,
-                      hasWindowIDAPI: PrivateAXWindow.available) {
+            pressTabs(elements, target: target, pid: app.processIdentifier, generation: generation,
+                      hasWindowIDAPI: PrivateAXWindow.available, onFocused: onFocused) {
+                guard isCurrentActivationGeneration(generation) else { return }
                 if let fallbackAXIndex {
-                    focusAXWindow(wins[fallbackAXIndex])
+                    if focusAXWindow(wins[fallbackAXIndex]) { onFocused?() }
                 } else {
-                    SkyLightFocus.focus(pid: app.processIdentifier, windowID: target.windowID)
+                    focusViaSkyLight(target: target, pid: app.processIdentifier,
+                                     generation: generation, onFocused: onFocused)
                 }
             }
         case .skyLight:
-            SkyLightFocus.focus(pid: app.processIdentifier, windowID: target.windowID)
+            focusViaSkyLight(target: target, pid: app.processIdentifier,
+                             generation: generation, onFocused: onFocused)
         }
     }
 
-    private static func focusAXWindow(_ window: AXUIElement) {
+    private static func focusViaSkyLight(target: WindowInfo, pid: pid_t,
+                                         generation: UInt64, onFocused: (() -> Void)?) {
+        guard isCurrentActivationGeneration(generation),
+              SkyLightFocus.focus(pid: pid, windowID: target.windowID) else { return }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) {
+            guard isCurrentActivationGeneration(generation) else { return }
+            if !PrivateAXWindow.available || focusedWindowID(pid: pid) == target.windowID {
+                onFocused?()
+            }
+        }
+    }
+
+    @discardableResult
+    private static func focusAXWindow(_ window: AXUIElement) -> Bool {
         var minimized: CFTypeRef?
         if AXUIElementCopyAttributeValue(window, kAXMinimizedAttribute as CFString, &minimized) == .success,
            (minimized as? Bool) == true {
             AXUIElementSetAttributeValue(window, kAXMinimizedAttribute as CFString, kCFBooleanFalse)
         }
-        AXUIElementPerformAction(window, kAXRaiseAction as CFString)
+        let raised = AXUIElementPerformAction(window, kAXRaiseAction as CFString) == .success
         AXUIElementSetAttributeValue(window, kAXMainAttribute as CFString, kCFBooleanTrue)
         AXUIElementSetAttributeValue(window, kAXFocusedAttribute as CFString, kCFBooleanTrue)
+        return raised
     }
 
     /// 逐个按同名标签，150ms 后核对焦点窗口 ID；取消/命中即停，全部不中则回落 `onMiss`。
     private static func pressTabs(_ tabs: [AXUIElement], target: WindowInfo, pid: pid_t,
                                   generation: UInt64, hasWindowIDAPI: Bool,
+                                  onFocused: (() -> Void)?,
                                   onMiss: @escaping () -> Void) {
+        guard isCurrentActivationGeneration(generation) else { return }
         guard let first = tabs.first else {
             onMiss()
             return
@@ -452,13 +446,16 @@ enum WindowSwitcher {
         guard hasWindowIDAPI else { return }
         let rest = Array(tabs.dropFirst())
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) {
-            guard pressGeneration.withLock({ $0 }) == generation else { return }
-            if focusedWindowID(pid: pid) == target.windowID { return }
+            guard isCurrentActivationGeneration(generation) else { return }
+            if focusedWindowID(pid: pid) == target.windowID {
+                onFocused?()
+                return
+            }
             if rest.isEmpty {
                 onMiss()
             } else {
                 pressTabs(rest, target: target, pid: pid, generation: generation,
-                          hasWindowIDAPI: hasWindowIDAPI, onMiss: onMiss)
+                          hasWindowIDAPI: hasWindowIDAPI, onFocused: onFocused, onMiss: onMiss)
             }
         }
     }

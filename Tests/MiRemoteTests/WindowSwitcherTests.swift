@@ -1,3 +1,4 @@
+import AppKit
 import ApplicationServices
 import Testing
 @testable import MiRemote
@@ -60,26 +61,49 @@ struct WindowSwitcherTests {
         #expect(!SkyLightFocus.focus(pid: 1, windowID: 99, symbols: nil))
     }
 
-    @Test func ghostFilterPreservesOtherSpaceAndDegradedCases() {
-        let wins = [
-            Win(pid: 1, windowID: 10, title: "Active"),
-            Win(pid: 1, windowID: 11, title: "OtherSpace"),
-            Win(pid: 1, windowID: 12, title: "Zombie"),
-        ]
+    @Test func activationGenerationAndMRUProviderLifecycle() {
+        let g1 = WindowSwitcher.beginActivationGeneration()
+        #expect(WindowSwitcher.isCurrentActivationGeneration(g1))
+        let g2 = WindowSwitcher.beginActivationGeneration()
+        #expect(g2 != g1)
+        #expect(!WindowSwitcher.isCurrentActivationGeneration(g1))
+        #expect(WindowSwitcher.isCurrentActivationGeneration(g2))
 
-        // Non-tabbed app (empty tabTitles): other-Space window 11 must NOT be dropped.
-        #expect(WindowSwitcher.filterGroupWindows(wins, axWindowIDs: [10], tabTitles: [], hasWindowIDAPI: true)
-            .map(\.windowID) == [10, 11, 12])
+        let ownerA = UUID()
+        let ownerB = UUID()
+        defer {
+            WindowSwitcher.clearMRUProvider(owner: ownerA)
+            WindowSwitcher.clearMRUProvider(owner: ownerB)
+        }
+        WindowSwitcher.setMRUProvider(owner: ownerA) { [11] }
+        #expect(WindowSwitcher.currentMRU() == [11])
+        WindowSwitcher.setMRUProvider(owner: ownerB) { [22] }
+        WindowSwitcher.clearMRUProvider(owner: ownerA)
+        #expect(WindowSwitcher.currentMRU() == [22])
+        WindowSwitcher.clearMRUProvider(owner: ownerB)
+        #expect(WindowSwitcher.currentMRU().isEmpty)
+    }
 
-        // Missing AX permission (empty axWindowIDs) or missing private ID API: keep all windows.
-        #expect(WindowSwitcher.filterGroupWindows(wins, axWindowIDs: [], tabTitles: ["Active"], hasWindowIDAPI: true)
-            .map(\.windowID) == [10, 11, 12])
-        #expect(WindowSwitcher.filterGroupWindows(wins, axWindowIDs: [10], tabTitles: ["Active"], hasWindowIDAPI: false)
-            .map(\.windowID) == [10, 11, 12])
+    @MainActor
+    @Test func thumbnailCachePurgesEntriesWhenPermissionIsRevoked() {
+        var allowed = true
+        let cache = WindowThumbnailCache(hasCapturePermission: { allowed })
+        let image = NSImage(size: NSSize(width: 20, height: 10))
+        cache.storeForTesting(image, for: 42)
+        #expect(cache.images(for: [42]).count == 1)
 
-        // Tabbed app with AX window IDs available drops closed-tab ghost 12 while keeping hidden tab 11.
-        #expect(WindowSwitcher.filterGroupWindows(wins, axWindowIDs: [10], tabTitles: ["Active", "OtherSpace"], hasWindowIDAPI: true)
-            .map(\.windowID) == [10, 11])
+        allowed = false
+        #expect(cache.images(for: [42]).isEmpty)
+
+        // Revoked cache entries remain cleared even if permission becomes available again.
+        allowed = true
+        #expect(cache.images(for: [42]).isEmpty)
+
+        cache.storeForTesting(image, for: 43)
+        allowed = false
+        cache.capture([43]) { _, _ in Issue.record("Should not capture without permission") }
+        allowed = true
+        #expect(cache.images(for: [43]).isEmpty)
     }
 
     @Test func mruAndThumbnailHelpersWorkDeterministically() {

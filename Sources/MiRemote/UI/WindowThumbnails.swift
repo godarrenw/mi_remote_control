@@ -13,11 +13,25 @@ final class WindowThumbnailCache {
     nonisolated static let freshness: TimeInterval = 2
 
     private struct Entry { let image: NSImage; let at: Date }
+    private let hasCapturePermission: () -> Bool
     private var cache: [CGWindowID: Entry] = [:]
     private var generation = 0
 
-    /// 已有的缓存图（不论新旧），供视图首帧直接显示。
+    init(hasCapturePermission: @escaping () -> Bool = { CGPreflightScreenCaptureAccess() }) {
+        self.hasCapturePermission = hasCapturePermission
+    }
+
+    /// 供测试预置缓存条目，以验证权限撤销时缓存会立即清空。
+    func storeForTesting(_ image: NSImage, for id: CGWindowID, at date: Date = Date()) {
+        cache[id] = Entry(image: image, at: date)
+    }
+
+    /// 已有的缓存图（不论新旧），供视图首帧直接显示；若录屏权限已撤销则清空并拒返回。
     func images(for ids: [CGWindowID]) -> [CGWindowID: NSImage] {
+        guard hasCapturePermission() else {
+            cache.removeAll()
+            return [:]
+        }
         var out: [CGWindowID: NSImage] = [:]
         for id in ids { if let e = cache[id] { out[id] = e.image } }
         return out
@@ -62,13 +76,24 @@ final class WindowThumbnailCache {
     func capture(_ ids: [CGWindowID], onImage: @escaping (CGWindowID, NSImage) -> Void) {
         generation += 1
         let gen = generation
+        guard hasCapturePermission() else {
+            cache.removeAll()
+            return
+        }
         let cachedAt = cache.mapValues { $0.at }
         let wanted = Self.stale(ids, cachedAt: cachedAt, now: Date())
         guard !wanted.isEmpty else { return }
         Task { @MainActor in
             guard let content = try? await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: false)
-            else { log("缩略图：SCShareableContent 不可用（屏幕录制权限？）"); return }
-            guard gen == self.generation else { return }
+            else {
+                self.cache.removeAll()
+                log("缩略图：SCShareableContent 不可用（屏幕录制权限？）")
+                return
+            }
+            guard gen == self.generation, self.hasCapturePermission() else {
+                if !self.hasCapturePermission() { self.cache.removeAll() }
+                return
+            }
             let byID = Dictionary(content.windows.map { ($0.windowID, $0) },
                                   uniquingKeysWith: { first, _ in first })
             await withTaskGroup(of: (CGWindowID, CGImage?).self) { group in

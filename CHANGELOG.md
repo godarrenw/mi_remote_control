@@ -24,7 +24,7 @@
   改为按 CGWindowID 定位（`_AXUIElementGetWindow` 动态解析），标题仅在无法取 ID 时兜底；前置前先取消最小化并设主窗口/焦点。
 - **原生标签页切不到**：未选中的标签页不在 AX 窗口列表里（Ghostty 实测）。AX 找不到时按标题按下
   AXTabGroup 的标签按钮（同名逐个按并用焦点窗口 ID 核对）；AX 完全不可见（其他 Space）时用 SkyLight
-  按窗口 ID 置前兜底（`SkyLightFocus`，dlsym 动态解析）。选择器按标签配额过滤已关闭标签残留的幽灵窗口。
+  按窗口 ID 置前兜底（`SkyLightFocus`，dlsym 动态解析）。
 - **Mac 内置麦克风模式仍启停 BlackHole 导致爆音**：模式 B 的设计契约是遥控器只负责触发
   语音工具、由 Mac 麦克风收音，但运行时此前仍无条件启动、写入并停止 BlackHole 的
   `AVAudioEngine`。现在模式 B 与关闭模式完全绕过 PCM/BlackHole，仅保留首个真实 BLE

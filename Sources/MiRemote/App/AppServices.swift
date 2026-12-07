@@ -572,6 +572,8 @@ final class KeyMapperApp: MappingEngineDelegate {
 
     /// 前台切换 observer token：stop/deinit 时移除，防旧服务泄漏与回调叠加。
     private var activateObserver: NSObjectProtocol?
+    private let mruProviderOwner = UUID()
+    private var invalidated = false
 
     init(config: MappingConfig, verbose: Bool) {
         self.verbose = verbose
@@ -585,7 +587,7 @@ final class KeyMapperApp: MappingEngineDelegate {
             engine.setActiveProfile(front.bundleIdentifier)
             onActiveApplication?(front.bundleIdentifier)
         }
-        WindowSwitcher.setMRUProvider { [weak self] in self?.windowMRU.snapshot() ?? [] }
+        WindowSwitcher.setMRUProvider(owner: mruProviderOwner) { [weak self] in self?.windowMRU.snapshot() ?? [] }
         if Thread.isMainThread {
             windowMRU.start()
         } else {
@@ -610,6 +612,8 @@ final class KeyMapperApp: MappingEngineDelegate {
 
     /// 服务停止时显式解除通知订阅（closure observer 强持有直至 remove）。
     func invalidate() {
+        guard !invalidated else { return }
+        invalidated = true
         if let activateObserver {
             NSWorkspace.shared.notificationCenter.removeObserver(activateObserver)
         }
@@ -620,7 +624,7 @@ final class KeyMapperApp: MappingEngineDelegate {
             let mru = windowMRU
             DispatchQueue.main.async { mru.stop() }
         }
-        WindowSwitcher.setMRUProvider(nil)
+        WindowSwitcher.clearMRUProvider(owner: mruProviderOwner)
     }
 
     deinit { invalidate() }

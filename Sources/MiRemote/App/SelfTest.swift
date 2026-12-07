@@ -398,24 +398,22 @@ enum SelfTest {
             expect(WindowSwitcher.orderByMRU(wins, mru: []).map(\.windowID) == [11, 22, 33], "无 MRU 保持 z 序")
         }
         do {
-            // 幽灵过滤与降级：Ghostty 一窗三标签实测——可见 5271 在 AX 里；隐藏 584/4063/2987 里 4063 与 2987 同名，
-            // 标签栏里该标题只有一个 → 只放行一个；无对应标签的隐藏窗口全部丢弃。
-            typealias W = WindowSwitcher.WindowInfo
-            let wins = [W(pid: 1, windowID: 5271, title: "B"), W(pid: 1, windowID: 4063, title: "C"),
-                        W(pid: 1, windowID: 2987, title: "C"), W(pid: 1, windowID: 584, title: "A"),
-                        W(pid: 1, windowID: 999, title: "zombie")]
-            let kept = WindowSwitcher.filterGroupWindows(wins, axWindowIDs: [5271], tabTitles: ["A", "B", "C"], hasWindowIDAPI: true)
-                .map(\.windowID)
-            expect(kept == [5271, 4063, 584], "隐藏标签页按标签配额放行、幽灵窗口丢弃")
-            // 可见窗口自身的标题也占配额：标签 B 已被可见 5271 占用，隐藏的同名 B 不放行
-            let dup = WindowSwitcher.filterGroupWindows([wins[0], W(pid: 1, windowID: 7, title: "B")],
-                                                        axWindowIDs: [5271], tabTitles: ["B"], hasWindowIDAPI: true).map(\.windowID)
-            expect(dup == [5271], "可见窗口占用同名标签配额")
-            // 私有 ID API 缺失、无 AX 窗口或无原生标签栏（跨 Space 多窗）时保留全部窗口
-            expect(WindowSwitcher.filterGroupWindows(wins, axWindowIDs: [5271], tabTitles: [], hasWindowIDAPI: true).count == wins.count,
-                   "无标签栏 App 保留跨 Space 窗口")
-            expect(WindowSwitcher.filterGroupWindows(wins, axWindowIDs: [5271], tabTitles: ["A"], hasWindowIDAPI: false).count == wins.count,
-                   "缺失私有 ID 符号时降级保留窗口")
+            // 切换世代防过期回调 + owner 隔离的 MRU 提供器生命周期
+            let g1 = WindowSwitcher.beginActivationGeneration()
+            expect(WindowSwitcher.isCurrentActivationGeneration(g1), "新切窗世代立即生效")
+            let g2 = WindowSwitcher.beginActivationGeneration()
+            expect(g2 != g1 && !WindowSwitcher.isCurrentActivationGeneration(g1) && WindowSwitcher.isCurrentActivationGeneration(g2),
+                   "后续切窗使旧世代失效")
+
+            let ownerA = UUID()
+            let ownerB = UUID()
+            WindowSwitcher.setMRUProvider(owner: ownerA) { [101] }
+            expect(WindowSwitcher.currentMRU() == [101], "注册 ownerA MRU provider 生效")
+            WindowSwitcher.setMRUProvider(owner: ownerB) { [202] }
+            WindowSwitcher.clearMRUProvider(owner: ownerA)
+            expect(WindowSwitcher.currentMRU() == [202], "旧 ownerA 注销不清除新 ownerB 的 MRU provider")
+            WindowSwitcher.clearMRUProvider(owner: ownerB)
+            expect(WindowSwitcher.currentMRU().isEmpty, "当前 ownerB 注销后清空 MRU provider")
         }
         do {
             // 激活规划：同名隐藏标签页优先按标签按钮切换，不被不同 ID 的同名可见窗截胡
