@@ -46,6 +46,32 @@ final class KeyInputGate: @unchecked Sendable {
     }
 }
 
+struct KeyPressFilter {
+    enum Decision {
+        case ignore, forward, recover
+    }
+
+    // Use the gap since the last report. A stream of duplicate downs must never
+    // start another repeat sequence, even after the engine reaches its cap.
+    static let directionQuietNs: UInt64 = 4_000_000_000
+    private var lastDown: [RemoteKey: UInt64] = [:]
+
+    mutating func accept(_ event: ButtonEvent) -> Decision {
+        guard event.isDown else {
+            return lastDown.removeValue(forKey: event.key) == nil ? .ignore : .forward
+        }
+        let previous = lastDown.updateValue(event.timeNs, forKey: event.key)
+        guard let previous else { return .forward }
+        if event.key.isDirection, event.timeNs >= previous,
+           event.timeNs - previous >= Self.directionQuietNs {
+            return .recover
+        }
+        return .ignore
+    }
+
+    mutating func reset() { lastDown.removeAll() }
+}
+
 /// Main-run-loop lifecycle for the passive listener and device-scoped mapping.
 final class KeyInputService: HIDEngineDelegate, @unchecked Sendable {
     static func permissionsGranted() -> Bool {
@@ -55,7 +81,7 @@ final class KeyInputService: HIDEngineDelegate, @unchecked Sendable {
 
     private let target: KeyMapperApp
     private let health: HealthMonitor
-    private let remapper = KeyRemapper { log("HIDUTIL \($0)") }
+    private let remapper = KeyRemapper { log("HID \($0)") }
     private lazy var reader = HIDEngine(delegate: self)
     private var timer: Timer?
     private var running = false
@@ -63,7 +89,7 @@ final class KeyInputService: HIDEngineDelegate, @unchecked Sendable {
     private var suspended = false
     private var listening = false
     private var mappingActive = false
-    private var pressed: Set<RemoteKey> = []
+    private var pressed = KeyPressFilter()
     private var nextMappingCheck: DispatchTime = .now()
     private var gate: KeyInputGate { target.inputGate }
 
@@ -85,12 +111,14 @@ final class KeyInputService: HIDEngineDelegate, @unchecked Sendable {
         refresh()
     }
 
-    func stop() {
+    func stop() -> Bool {
         running = false
+        let restored = closeInput(reason: "按键服务停止") || remapper.restore()
+        if !restored { log("F21 映射未能恢复，请断开并重新连接蓝牙遥控器") }
         timer?.invalidate()
         timer = nil
-        closeInput(reason: "按键服务停止")
         stopReader()
+        return restored
     }
 
     func setSleeping(_ sleeping: Bool) {
@@ -152,17 +180,18 @@ final class KeyInputService: HIDEngineDelegate, @unchecked Sendable {
         health.setListenerAlive(false)
     }
 
-    private func closeInput(reason: String) {
+    @discardableResult
+    private func closeInput(reason: String) -> Bool {
         gate.close()
         if mappingActive {
             mappingActive = false
-            pressed.removeAll()
+            pressed.reset()
             target.engine.resetInputState(reason: reason)
             MouseMode.shared.deactivate()
             health.setMappingInstalled(false)
             nextMappingCheck = .now()
         }
-        _ = remapper.restore()
+        return remapper.restore()
     }
 
     func hidLog(_ message: String) { target.hidLog(message) }
@@ -173,10 +202,10 @@ final class KeyInputService: HIDEngineDelegate, @unchecked Sendable {
             if mappingActive { refresh() }
             return
         }
-        if event.isDown {
-            guard pressed.insert(event.key).inserted else { return }
-        } else {
-            guard pressed.remove(event.key) != nil else { return }
+        switch pressed.accept(event) {
+        case .ignore: return
+        case .recover: target.engine.cancelDirectionPress(event.key, token: token)
+        case .forward: break
         }
         target.hidButton(event)
     }

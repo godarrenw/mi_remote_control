@@ -155,7 +155,7 @@ final class MappingEngine: @unchecked Sendable {
         baseArrowPresses[key] = arrowSequence
         repeatingArrows.insert(key)
         runner.runBaseArrow(name, repeating: false)
-        let deadline = DispatchTime.now() + .seconds(Self.repeatLimitSeconds)
+        let deadline = now() + .seconds(Self.repeatLimitSeconds)
         scheduleArrow(key, name: name, press: arrowSequence,
                       delay: Self.repeatDelayMs, remaining: Self.maxRepeatsPerPress, deadline: deadline)
     }
@@ -164,7 +164,7 @@ final class MappingEngine: @unchecked Sendable {
                                deadline: DispatchTime) {
         scheduleInput(delay) { [weak self] in
             guard let self, self.baseArrowPresses[key] == press, self.repeatingArrows.contains(key),
-                  self.canRepeatBaseArrows, !self.isSuspended, DispatchTime.now() < deadline else { return }
+                  self.canRepeatBaseArrows, !self.isSuspended, self.now() < deadline else { return }
             self.runner.runBaseArrow(name, repeating: true)
             if remaining > 1 {
                 self.scheduleArrow(key, name: name, press: press,
@@ -183,6 +183,7 @@ final class MappingEngine: @unchecked Sendable {
     private let dispatch: (@escaping () -> Void) -> Void
     /// 延迟 ms 毫秒后在执行上下文回调（生产=queue.asyncAfter；测试=虚拟时钟登记）。
     private let scheduleAfter: (Int, @escaping () -> Void) -> Void
+    private let now: () -> DispatchTime
     /// 浮层回调投递到主线程（生产=DispatchQueue.main.async；测试=同步就地执行）。
     private let mainDispatch: (@escaping () -> Void) -> Void
 
@@ -210,7 +211,8 @@ final class MappingEngine: @unchecked Sendable {
                  dispatch: @escaping (@escaping () -> Void) -> Void,
                  scheduleAfter: @escaping (Int, @escaping () -> Void) -> Void,
                  mainDispatch: @escaping (@escaping () -> Void) -> Void = { $0() },
-                 inputGate: KeyInputGate? = nil) {
+                 inputGate: KeyInputGate? = nil,
+                 now: @escaping () -> DispatchTime = DispatchTime.now) {
         self.config = config
         self.runner = runner
         self.inputGate = inputGate
@@ -218,6 +220,7 @@ final class MappingEngine: @unchecked Sendable {
         self.dispatch = dispatch
         self.scheduleAfter = scheduleAfter
         self.mainDispatch = mainDispatch
+        self.now = now
         self.globalProfile = config.profiles["global"] ?? [:]
     }
 
@@ -239,6 +242,22 @@ final class MappingEngine: @unchecked Sendable {
         dispatch { [weak self] in
             guard let self else { return }
             self.withInput(token) { self._handle(event) }
+        }
+    }
+
+    /// Drop a stale press without running its release/tap binding.
+    func cancelDirectionPress(_ key: RemoteKey, token: UInt64?) {
+        dispatch { [weak self] in
+            guard let self else { return }
+            self.withInput(token) {
+                self.baseArrowPresses.removeValue(forKey: key)
+                self.repeatingArrows.remove(key)
+                if let old = self.states[key] {
+                    self.states[key] = KeyState(seq: old.seq &+ 1)
+                }
+                if self.momentaryOwner == key { self.clearMomentary() }
+                _ = MouseMode.shared.handle(key: key, isDown: false)
+            }
         }
     }
 
@@ -362,7 +381,7 @@ final class MappingEngine: @unchecked Sendable {
         if MouseMode.shared.handle(key: event.key, isDown: event.isDown) { return }
         // Home 打开的调度中心模式：左右直接切 Space，并续期 20 秒状态窗口。
         // 同一次按压的 keyUp 也在此吞掉，避免给普通按键状态机留下孤儿事件。
-        if TransientSystemUI.isMissionControlActive(), isDirection(event.key) {
+        if TransientSystemUI.isMissionControlActive(), event.key.isDirection {
             if event.isDown {
                 switch event.key {
                 case .left:  runner.run(.system("space_left"))
@@ -398,7 +417,7 @@ final class MappingEngine: @unchecked Sendable {
 
         // 1) 手势：OK 整个物理按住期间都有效。不能把判定窗口卡在 holdMs 内，
         //    否则用户自然地“按稳 OK 再按方向”时，手势会被长按抢走。
-        if isDirection(key), let dir = gestureDirection(key) {
+        if key.isDirection, let dir = gestureDirection(key) {
             let okState = states[.ok] ?? KeyState()
             if okState.phase == .down,
                let gestureAction = binding(for: .ok)?.gesture?[dir] {
@@ -710,10 +729,6 @@ final class MappingEngine: @unchecked Sendable {
         }
     }
 
-    private func isDirection(_ k: RemoteKey) -> Bool {
-        k == .up || k == .down || k == .left || k == .right
-    }
-
     /// 方向键 → gesture 字典键名；非方向键返回 nil。
     private func gestureDirection(_ k: RemoteKey) -> String? {
         switch k {
@@ -750,6 +765,7 @@ extension MappingEngine {
     /// 虚拟时钟：登记延迟回调，`advance` 按时间序触发（允许回调再登记新回调）。
     private final class ManualClock {
         private var now = 0
+        var time: DispatchTime { DispatchTime(uptimeNanoseconds: UInt64(now) * 1_000_000) }
         private var pending: [(at: Int, work: () -> Void)] = []
 
         func schedule(_ ms: Int, _ work: @escaping () -> Void) {
@@ -999,7 +1015,7 @@ extension MappingEngine {
                                    dispatch: { input.append($0) },
                                    scheduleAfter: { clock.schedule($0, $1) },
                                    mainDispatch: { overlayEvents.append($0) },
-                                   inputGate: gate)
+                                   inputGate: gate, now: { clock.time })
         let arrow = Action.keyStroke(key: "up_arrow", mods: [])
         func drain() {
             while !input.isEmpty { input.removeFirst()() }
@@ -1029,6 +1045,9 @@ extension MappingEngine {
         event(.up, true)
         clock.advance(10_000)
         expect(runner.actions.count == 1 + maxRepeatsPerPress, "missing key up reaches a finite cap")
+        engine.cancelDirectionPress(.up, token: gate.token)
+        event(.up, true)
+        expect(runner.actions.count == 2 + maxRepeatsPerPress, "reset allows the next press without key up")
         event(.up, false)
 
         runner.actions.removeAll()

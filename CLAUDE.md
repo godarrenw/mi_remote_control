@@ -8,23 +8,24 @@ MiRemote：小米蓝牙遥控器 2 Pro → macOS 全能控制台。Swift 6，零
 
 ```bash
 ./build.sh                       # swiftc 直编 → .build/miremote（RELEASE=1 开 -O）
-.build/miremote --self-test      # 全部测试（唯一测试入口，必须全绿）
-.build/miremote --ui-preview     # 只起 GUI，不装 hidutil 映射、不抢键盘、不连蓝牙
+.build/miremote --self-test      # 内置自检（必须全绿）
+.build/miremote --ui-preview     # 只起 GUI，不装 HID 映射、不抢键盘、不连蓝牙
 .build/miremote --doctor         # 环境体检（只读子命令，不受单实例锁限制）
 .build/miremote --verbose --keys --doubao   # CLI 服务模式：完整跑按键+语音，盯日志
 .build/miremote --run-action '{"type":"key_stroke","key":"return"}'   # 单条动作冒烟
 bash -n scripts/*.sh             # 改了打包脚本后的语法闸门
 ```
 
-**不要用 `swift build`。** `Package.swift` 只用于表达目录布局；Command Line Tools 不带
-XCTest/Swift Testing，所以测试是**编进二进制**、用 `--self-test` 跑的。`build.sh` 还用
-`-sectcreate` 把 `Resources/Info-cli.plist` 嵌进 `__TEXT`——CLI 二进制没有 bundle，
-缺这个 plist 时 TCC 会在用 CoreBluetooth 的瞬间直接杀进程。
+用 `./build.sh` 构建 CLI。脚本用 `-sectcreate` 把 `Resources/Info-cli.plist` 嵌进
+`__TEXT`，为无 bundle 的 CLI 提供 CoreBluetooth 权限说明。
 
-### 跑/加单个测试
+`.build/miremote --self-test` 运行编进二进制的内置自检。`Tests/MiRemoteTests` 下的
+Swift Testing 单元测试单独运行。Xcode 用 `swift test --disable-xctest`，仅安装
+Command Line Tools 时见 [CONTRIBUTING.md](CONTRIBUTING.md#构建环境) 的框架和插件参数。
 
-`SelfTest.run()`（`Sources/MiRemote/App/SelfTest.swift`）是一条顺序执行的 `expect(...)` 流水，
-**没有按名字跑单测的机制**。新增测试的两种方式：
+### 新增内置自检
+
+`SelfTest.run()`（`Sources/MiRemote/App/SelfTest.swift`）会顺序执行所有 `expect(...)`。
 
 - 纯逻辑、属于某个模块 → 在该模块里加 `static func selfCheck() -> Bool`（见
   `MappingEngine` / `ActionRunner` / `WorkspaceActions` / `OverlayCenter` / `RemoteDiagram`），
@@ -42,7 +43,7 @@ XCTest/Swift Testing，所以测试是**编进二进制**、用 `--self-test` �
 两条链路在代码里完全独立，**互相不能有依赖**：
 
 ```
-按键：被动 IOHID 读取原始 usage → RemoteKey（另以设备限定 hidutil 映射抑制原生动作）
+按键：被动 IOHID 读取原始 usage → RemoteKey（另以设备限定 HID 映射抑制原生动作）
       → MappingEngine（层/tap/hold/double/手势/per-app） → Action → ActionRunner
 语音：ATVVBridge（CoreBluetooth 状态机） → ADPCMDecoder → PCMSink
       → AudioBridge（AVAudioEngine） → BlackHole 2ch → 输入法出字

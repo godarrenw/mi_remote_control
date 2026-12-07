@@ -49,6 +49,13 @@ protocol PCMSink: AnyObject {
 enum RemoteKey: String, CaseIterable, Codable {
     case power, voice, up, down, left, right, ok, back, home, menu, tv, volUp, volDown
 
+    var isDirection: Bool {
+        switch self {
+        case .up, .down, .left, .right: return true
+        default: return false
+        }
+    }
+
     static let usageMap: [UInt32: RemoteKey] = [
         0x66: .power, 0x3E: .voice,
         0x52: .up, 0x51: .down, 0x50: .left, 0x4F: .right, 0x28: .ok,

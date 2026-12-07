@@ -5,18 +5,21 @@ struct KeyInputTests {
     private final class Device {
         var id: UInt64 = 1
         var entries: [KeyRemapper.Entry] = []
-        var writes: [[KeyRemapper.Entry]] = []
+        var writes: [KeyRemapper.Snapshot] = []
+        var otherDevices: [KeyRemapper.Snapshot] = []
         var readable = true
-        var writeMapping: (([KeyRemapper.Entry]) -> Bool)?
+        var writeMapping: (([KeyRemapper.Entry]) -> KeyRemapper.WriteResult)?
 
         func remapper() -> KeyRemapper {
             KeyRemapper(read: {
-                self.readable ? KeyRemapper.Snapshot(serviceID: self.id, entries: self.entries) : nil
-            }, write: { entries in
-                self.writes.append(entries)
+                self.readable
+                    ? [KeyRemapper.Snapshot(serviceID: self.id, entries: self.entries)] + self.otherDevices
+                    : nil
+            }, write: { expected, entries in
+                self.writes.append(KeyRemapper.Snapshot(serviceID: expected.serviceID, entries: entries))
                 if let writeMapping = self.writeMapping { return writeMapping(entries) }
                 self.entries = entries
-                return true
+                return .written
             })
         }
     }
@@ -31,27 +34,26 @@ struct KeyInputTests {
         #expect(Set(KeyRemapper.entries.map(\.dst)) == [0x700000070])
     }
 
-    @Test func scopedReadbackRequiresUnambiguousServiceAndValidMapping() throws {
-        #expect(KeyRemapper.parse("") == nil)
-        #expect(KeyRemapper.parse("RegistryID Key Value\n") == nil)
-        #expect(KeyRemapper.parse("(null)") == nil)
-        #expect(KeyRemapper.parse("100001209 UserKeyMapping (null)\n100001210 UserKeyMapping (null)") == nil)
-        #expect(KeyRemapper.parse("100001209 UserKeyMapping ()\n100001210 UserKeyMapping ()") == nil)
-        #expect(KeyRemapper.parse("100001209 UserKeyMapping ( { HIDKeyboardModifierMappingSrc = 1; } )") == nil)
+    @Test func scopedReadbackParsesAllServiceRowsAndRejectsMalformedMappings() throws {
+        #expect(KeyRemapper.parseMappings("") == [])
+        #expect(KeyRemapper.parseMappings("RegistryID Key Value\n") == [])
+        #expect(KeyRemapper.parseMappings("(null)") == nil)
+        #expect(KeyRemapper.parseMappings("100001209 UserKeyMapping (null)\n100001209 UserKeyMapping (null)") == nil)
+        #expect(KeyRemapper.parseMappings("100001209 UserKeyMapping ( { HIDKeyboardModifierMappingSrc = 1; } )") == nil)
 
-        let empty = try #require(KeyRemapper.parse("RegistryID Key Value\n100001209 UserKeyMapping (null)\n"))
-        #expect(empty.serviceID == 0x100001209)
-        #expect(empty.entries == [])
-        #expect(KeyRemapper.parse("100001209 UserKeyMapping (\n)\n") == empty)
-        let mapped = try #require(KeyRemapper.parse("""
-            100001209 UserKeyMapping (
+        let empty = KeyRemapper.Snapshot(serviceID: 0x100001209, entries: [])
+        #expect(KeyRemapper.parseMappings("100001209 UserKeyMapping (\n)\n") == [empty])
+        let mapped = try #require(KeyRemapper.parseMappings("""
+            RegistryID Key Value
+            100001209 UserKeyMapping (null)
+            100001210 UserKeyMapping (
                 {
                     HIDKeyboardModifierMappingSrc = 30064771076;
                     HIDKeyboardModifierMappingDst = 0x700000005;
                 }
             )
             """))
-        #expect(mapped.entries == [foreign])
+        #expect(mapped == [empty, KeyRemapper.Snapshot(serviceID: 0x100001210, entries: [foreign])])
     }
 
     @Test func conflictsAndReadFailureNeverWrite() {
@@ -111,15 +113,77 @@ struct KeyInputTests {
         device.entries = [foreign]
         device.writeMapping = { [weak device] entries in
             if entries.count > 1 { device?.entries = Array(entries.prefix(2)) }
-            return false
+            return .failed
         }
         #expect(!remapper.install())
         #expect(!remapper.verify())
         #expect(device.entries.count == 2)
-        #expect(device.writes.last == [foreign])
+        #expect(device.writes.last?.entries == [foreign])
         device.writeMapping = nil
         #expect(remapper.restore())
         #expect(device.entries == [foreign])
+    }
+
+    @Test func ambiguousServicesBlockInstallButRestoreStillTargetsOwner() {
+        let device = Device()
+        let remapper = device.remapper()
+        let other = KeyRemapper.Snapshot(serviceID: 2, entries: KeyRemapper.entries)
+        device.otherDevices = [other]
+        #expect(!remapper.install())
+        #expect(device.writes.isEmpty)
+        device.otherDevices = []
+        #expect(remapper.install())
+
+        device.otherDevices = [other]
+        #expect(!remapper.verify())
+        #expect(remapper.restore())
+        #expect(device.writes.map(\.serviceID) == [1, 1])
+        #expect(device.entries.isEmpty)
+        #expect(device.otherDevices == [other])
+    }
+
+    @Test func unreadableMappingRetainsOwnerForRetry() {
+        let device = Device()
+        device.entries = [foreign]
+        let remapper = device.remapper()
+        #expect(remapper.install())
+
+        device.readable = false
+        #expect(!remapper.restore())
+        #expect(device.writes.count == 1)
+        #expect(device.entries == [foreign] + KeyRemapper.entries)
+
+        device.readable = true
+        #expect(remapper.restore())
+        #expect(device.entries == [foreign])
+    }
+
+    @Test func skippedWriteDoesNotClaimSomeoneElsesMapping() {
+        let device = Device()
+        let remapper = device.remapper()
+        device.writeMapping = { [weak device] _ in
+            device?.entries = KeyRemapper.entries
+            return .skipped
+        }
+        #expect(!remapper.install())
+        #expect(remapper.restore())
+        #expect(device.entries == KeyRemapper.entries)
+        #expect(device.writes.count == 1)
+    }
+
+    @Test func staleDirectionRecoversAfterQuietButContinuousReportsStayDeduplicated() {
+        var filter = KeyPressFilter()
+        let quiet = KeyPressFilter.directionQuietNs
+        func down(at time: UInt64) -> ButtonEvent { ButtonEvent(key: .up, isDown: true, timeNs: time) }
+
+        #expect(filter.accept(down(at: 0)) == .forward)
+        for n in UInt64(1)...10 {
+            #expect(filter.accept(down(at: n * (quiet / 2))) == .ignore)
+        }
+        #expect(filter.accept(down(at: 6 * quiet)) == .recover)
+        #expect(filter.accept(down(at: 6 * quiet + 1)) == .ignore)
+        #expect(filter.accept(ButtonEvent(key: .up, isDown: false, timeNs: 6 * quiet + 2)) == .forward)
+        #expect(filter.accept(down(at: 6 * quiet + 3)) == .forward)
     }
 
     @Test func repeatRoutingAndPermissionRevocationWithVirtualClock() {

@@ -704,8 +704,7 @@ final class AppServices {
             signal(number, SIG_IGN)
             let source = DispatchSource.makeSignalSource(signal: number, queue: .main)
             source.setEventHandler { [weak self] in
-                self?.stop()
-                exit(0)
+                exit(self?.stop() == false ? EXIT_FAILURE : EXIT_SUCCESS)
             }
             source.resume()
             return source
@@ -754,11 +753,12 @@ final class AppServices {
         bridge.start()
     }
 
-    /// 停止并恢复系统状态（hidutil 中转恢复、语音断开、shell 进程组清扫）。幂等。
-    func stop() {
-        guard started else { return }
+    /// 停止并恢复系统状态（HID 映射恢复、语音断开、shell 进程组清扫）。幂等。
+    @discardableResult
+    func stop() -> Bool {
+        guard started else { return true }
         started = false
-        keyInput?.stop()
+        let restored = keyInput?.stop() ?? true
         for source in exitSignals {
             source.cancel()
             signal(Int32(source.handle), SIG_DFL)
@@ -779,6 +779,7 @@ final class AppServices {
         // shell 动作派生的活动进程组：TERM→KILL 清扫，超时承诺随服务生命周期兑现。
         ShellProcessRegistry.shared.terminateAll()
         log("服务已停止")
+        return restored
     }
 
     /// 热加载映射配置（UI 写回 config.json 后调用）。

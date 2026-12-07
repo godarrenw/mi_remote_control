@@ -78,7 +78,7 @@ are two independent channels — perfect for a Mac to fully take over.
 └────────────────────────────────────────────────────────┘
 ```
 
-The passive IOHID listener reads the remote’s raw key usages. A device-scoped hidutil map sends
+The passive IOHID listener reads the remote’s raw key usages. A device-scoped HID mapping sends
 standard remote keys to F21 to suppress their default system actions. Base directions move the
 cursor on press and use a bounded repeat while held. Voice uses its own ATVV GATT connection
 through CoreBluetooth.
@@ -147,9 +147,10 @@ virtual audio device to feed the IME as a microphone. After installing
 [BlackHole 2ch](https://existential.audio/blackhole/) (free), set the microphone to BlackHole 2ch
 in the Doubao IME. It is not set as the system default device and does not affect normal calls.
 
-**Remote keys misbehaving after a force quit?** A normal exit restores the device mapping
-and preserves existing third-party entries. If a force quit leaves the F21 mapping behind,
-disconnect and reconnect the Bluetooth remote to recreate its HID service.
+**Remote keys misbehaving after exit?** MiRemote attempts to restore the device mapping on a
+normal exit. If the F21 mapping persists after exit, disconnect and reconnect the Bluetooth
+remote to recreate its HID service. macOS replaces the whole mapping table. Quit MiRemote
+before editing the same remote's mappings with another tool.
 
 ## Install (distribution build)
 

@@ -337,11 +337,17 @@ final class HealthMonitor: @unchecked Sendable {
                 status = .failed
                 message = "请检查授权、遥控器连接和已有 UserKeyMapping"
             }
-            items.append(RepairItem(name: "hidutil F21 映射", status: status,
+            items.append(RepairItem(name: "遥控器 F21 映射", status: status,
                                     message: message, guideURL: nil))
-        } else if let current = KeyRemapper.deviceMapping(), !current.entries.isEmpty {
-            items.append(RepairItem(name: "遥控器 UserKeyMapping", status: .info,
-                                    message: "设备存在映射。若上次强制退出后遥控器失灵，请断开并重新连接遥控器",
+        } else if let current = KeyRemapper.deviceMapping() {
+            if !current.entries.isEmpty {
+                items.append(RepairItem(name: "遥控器 UserKeyMapping", status: .info,
+                                        message: "设备存在映射。若退出后按键异常，请断开并重新连接遥控器",
+                                        guideURL: nil))
+            }
+        } else {
+            items.append(RepairItem(name: "遥控器 UserKeyMapping", status: .needsUser,
+                                    message: "未能读取单个遥控器的映射。请确认只连接一只匹配的遥控器，再重试",
                                     guideURL: nil))
         }
 
