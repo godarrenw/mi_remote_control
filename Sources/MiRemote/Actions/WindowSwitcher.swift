@@ -16,7 +16,7 @@ enum WindowSwitcher {
     static let visibleListOptions: CGWindowListOption = [.optionOnScreenOnly, .excludeDesktopElements]
     static let globalListOptions: CGWindowListOption = [.optionAll, .excludeDesktopElements]
 
-    struct WindowInfo {
+    struct WindowInfo: Equatable, Sendable {
         let pid: pid_t
         let windowID: CGWindowID
         let title: String
@@ -103,8 +103,22 @@ enum WindowSwitcher {
         guard AXUIElementCopyAttributeValue(axApp, kAXWindowsAttribute as CFString, &winsRef) == .success,
               let wins = winsRef as? [AXUIElement] else { return [] }
         var out: [(AXUIElement, String)] = []
-        for w in wins { collectTabButtons(w, depth: 0, into: &out) }
+        for w in wins {
+            _ = collectTabButtons(w, depth: 0, elementTimeout: 0.3, deadline: nil, into: &out)
+        }
         return out
+    }
+
+    enum AXAttrRead<Value> {
+        case value(Value)
+        case absent
+        case failed
+    }
+
+    /// 仅将 `.noValue` 与 `.attributeUnsupported` 视为元素本就无该属性/无子项；
+    /// 其余 AXError（含 `.cannotComplete`、`.invalidUIElement`）均视为读取失败。
+    static func isAbsentAXAttributeError(_ error: AXError) -> Bool {
+        error == .noValue || error == .attributeUnsupported
     }
 
     private static func axString(_ e: AXUIElement, _ attr: String) -> String? {
@@ -112,18 +126,253 @@ enum WindowSwitcher {
         return AXUIElementCopyAttributeValue(e, attr as CFString, &r) == .success ? r as? String : nil
     }
 
-    private static func collectTabButtons(_ e: AXUIElement, depth: Int, into out: inout [(AXUIElement, String)]) {
-        var kidsRef: CFTypeRef?
-        guard AXUIElementCopyAttributeValue(e, kAXChildrenAttribute as CFString, &kidsRef) == .success,
-              let kids = kidsRef as? [AXUIElement] else { return }
-        if axString(e, kAXRoleAttribute) == "AXTabGroup" {
-            for k in kids where axString(k, kAXSubroleAttribute) == "AXTabButton" {
-                out.append((k, axString(k, kAXTitleAttribute) ?? ""))
-            }
-            return
+    private static func readAXChildren(_ e: AXUIElement, timeout: Float? = nil) -> AXAttrRead<[AXUIElement]> {
+        if let timeout { AXUIElementSetMessagingTimeout(e, timeout) }
+        var ref: CFTypeRef?
+        let err = AXUIElementCopyAttributeValue(e, kAXChildrenAttribute as CFString, &ref)
+        switch err {
+        case .success:
+            if let kids = ref as? [AXUIElement] { return .value(kids) }
+            return .failed
+        case _ where isAbsentAXAttributeError(err):
+            return .absent
+        default:
+            return .failed
         }
-        guard depth < 4 else { return }   // 标签栏都在窗口顶层附近，不深挖整棵树
-        for k in kids { collectTabButtons(k, depth: depth + 1, into: &out) }
+    }
+
+    private static func readAXString(_ e: AXUIElement, _ attr: String, timeout: Float? = nil) -> AXAttrRead<String> {
+        if let timeout { AXUIElementSetMessagingTimeout(e, timeout) }
+        var ref: CFTypeRef?
+        let err = AXUIElementCopyAttributeValue(e, attr as CFString, &ref)
+        switch err {
+        case .success:
+            if let s = ref as? String { return .value(s) }
+            return .failed
+        case _ where isAbsentAXAttributeError(err):
+            return .absent
+        default:
+            return .failed
+        }
+    }
+
+    private static func axTimeout(for deadline: TimeInterval?, fallback: Float, now: () -> TimeInterval) -> Float? {
+        guard let deadline else { return fallback }
+        let remaining = deadline - now()
+        guard remaining > 0 else { return nil }
+        return Float(max(0.01, min(Double(maxAXElementTimeout), remaining)))
+    }
+
+    /// 通用标签遍历（生产与单测共用）：仅当所有识别到的 AXTabButton 都成功读出标题且无遍历/属性读取失败时返回 true。
+    @discardableResult
+    static func collectTabButtons<Element>(
+        _ element: Element,
+        depth: Int = 0,
+        shouldContinue: () -> Bool = { true },
+        children: (Element) -> AXAttrRead<[Element]>,
+        role: (Element) -> AXAttrRead<String>,
+        subrole: (Element) -> AXAttrRead<String>,
+        title: (Element) -> AXAttrRead<String>,
+        into out: inout [(Element, String)]
+    ) -> Bool {
+        guard shouldContinue() else { return false }
+        let kids: [Element]
+        switch children(element) {
+        case .value(let list):
+            kids = list
+        case .absent:
+            return true
+        case .failed:
+            return false
+        }
+
+        switch role(element) {
+        case .failed:
+            return false
+        case .value("AXTabGroup"):
+            var complete = true
+            for k in kids {
+                guard shouldContinue() else { return false }
+                switch subrole(k) {
+                case .failed:
+                    complete = false
+                case .absent:
+                    continue
+                case .value("AXTabButton"):
+                    guard shouldContinue() else { return false }
+                    switch title(k) {
+                    case .value(let tabTitle):
+                        out.append((k, tabTitle))
+                    case .absent, .failed:
+                        // 读不到标签标题时绝不写入空串充数，通知调用方保守降级
+                        complete = false
+                    }
+                case .value:
+                    continue
+                }
+            }
+            return complete
+        case .absent, .value:
+            break
+        }
+
+        guard depth < 4 else { return true }   // 标签栏都在窗口顶层附近，不深挖整棵树
+        var complete = true
+        for k in kids {
+            guard shouldContinue() else { return false }
+            if !collectTabButtons(
+                k,
+                depth: depth + 1,
+                shouldContinue: shouldContinue,
+                children: children,
+                role: role,
+                subrole: subrole,
+                title: title,
+                into: &out
+            ) {
+                complete = false
+            }
+        }
+        return complete
+    }
+
+    @discardableResult
+    private static func collectTabButtons(
+        _ e: AXUIElement,
+        depth: Int,
+        elementTimeout: Float = maxAXElementTimeout,
+        deadline: TimeInterval?,
+        now: () -> TimeInterval = { ProcessInfo.processInfo.systemUptime },
+        into out: inout [(AXUIElement, String)]
+    ) -> Bool {
+        collectTabButtons(
+            e,
+            depth: depth,
+            shouldContinue: { deadline == nil || deadline! - now() > 0 },
+            children: { elem in
+                guard let timeout = axTimeout(for: deadline, fallback: elementTimeout, now: now) else { return .failed }
+                return readAXChildren(elem, timeout: timeout)
+            },
+            role: { elem in
+                guard let timeout = axTimeout(for: deadline, fallback: elementTimeout, now: now) else { return .failed }
+                return readAXString(elem, kAXRoleAttribute, timeout: timeout)
+            },
+            subrole: { elem in
+                guard let timeout = axTimeout(for: deadline, fallback: elementTimeout, now: now) else { return .failed }
+                return readAXString(elem, kAXSubroleAttribute, timeout: timeout)
+            },
+            title: { elem in
+                guard let timeout = axTimeout(for: deadline, fallback: elementTimeout, now: now) else { return .failed }
+                return readAXString(elem, kAXTitleAttribute, timeout: timeout)
+            },
+            into: &out
+        )
+    }
+
+    struct TabbedAXWindow: Equatable, Sendable {
+        let windowID: CGWindowID
+        let tabTitles: [String]
+    }
+
+    /// 构造 AX 窗口快照纯逻辑：任一 AX 窗口缺失 CGWindowID 或标签读取不完整时返回 nil 保守保留全部条目。
+    static func buildAXWindowSnapshot<Element>(
+        windows: [Element],
+        windowID: (Element) -> CGWindowID?,
+        collectTabTitles: (Element) -> [String]?
+    ) -> (windowIDs: Set<CGWindowID>, tabbedWindows: [TabbedAXWindow])? {
+        var ids = Set<CGWindowID>()
+        var tabbed: [TabbedAXWindow] = []
+        var seenTabbed = Set<CGWindowID>()
+        for w in windows {
+            // 任一 AX 窗口拿不到 CGWindowID 都可能导致独立在屏/当前页窗口漏出 axWindowIDs，返回 nil 保守保留全部
+            guard let wid = windowID(w) else { return nil }
+            ids.insert(wid)
+            guard let titles = collectTabTitles(w) else { return nil }
+            if !titles.isEmpty {
+                if seenTabbed.insert(wid).inserted {
+                    tabbed.append(TabbedAXWindow(windowID: wid, tabTitles: titles))
+                }
+            }
+        }
+        return (ids, tabbed)
+    }
+
+    /// 一次读取 App 当前可见 AX 窗口 ID 及其中携带原生标签栏的窗口；任一标签标题读取失败、超时或 AX 窗口拿不到 ID 时返回 nil 保守降级。
+    private static func axWindowSnapshot(
+        pid: pid_t,
+        maxDuration: TimeInterval = defaultGhostFilterBudget,
+        now: () -> TimeInterval = { ProcessInfo.processInfo.systemUptime }
+    ) -> (windowIDs: Set<CGWindowID>, tabbedWindows: [TabbedAXWindow])? {
+        let deadline = now() + maxDuration
+        guard let appTimeout = axTimeout(for: deadline, fallback: maxAXElementTimeout, now: now) else { return nil }
+        let axApp = AXUIElementCreateApplication(pid)
+        AXUIElementSetMessagingTimeout(axApp, appTimeout)
+        var winsRef: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(axApp, kAXWindowsAttribute as CFString, &winsRef) == .success,
+              let wins = winsRef as? [AXUIElement] else { return nil }
+        return buildAXWindowSnapshot(
+            windows: wins,
+            windowID: { w in
+                guard let t = axTimeout(for: deadline, fallback: maxAXElementTimeout, now: now) else { return nil }
+                AXUIElementSetMessagingTimeout(w, t)
+                return windowID(of: w)
+            },
+            collectTabTitles: { w in
+                var buttons: [(AXUIElement, String)] = []
+                guard collectTabButtons(w, depth: 0, deadline: deadline, now: now, into: &buttons) else {
+                    return nil
+                }
+                return buttons.map(\.1)
+            }
+        )
+    }
+
+    /// 跨 Space 感知的幽灵标签过滤纯逻辑：
+    ///   1) 仅在私有 ID/Space API 可用、App 未隐藏、存在可见 AX 窗口与原生标签栏且当前页标题校验一致时启用；
+    ///   2) 只用含原生标签栏的 AX 窗口消耗标签配额（独立非标签窗不抢占配额）；
+    ///   3) 其他 Space（`otherSpace`）、无 Space 归属（`noSpace`，另一 Space 标签组内的隐藏标签亦无 Space 归属，无法仅凭此归属到已核验标签组）、在屏（`onScreenIDs`）、无标题或 Space 未知窗口一律保守保留；
+    ///   4) 同名候选在无法可靠区分活标签与幽灵时，只要该标题仍有剩余隐藏标签配额（`quota > 0`）即全部保留，仅过滤确属当前 Space（`currentSpaceOnly`）且无对应标签标题配额的候选。
+    static func filterGroupWindows(
+        _ group: [WindowInfo],
+        axWindowIDs: Set<CGWindowID>,
+        tabbedWindows: [TabbedAXWindow],
+        onScreenIDs: Set<CGWindowID>,
+        spacePlacements: [CGWindowID: WindowSpacePlacement],
+        hasWindowIDAPI: Bool,
+        hasSpaceAPI: Bool,
+        isAppHidden: Bool = false
+    ) -> [WindowInfo] {
+        guard hasWindowIDAPI, hasSpaceAPI, !isAppHidden, !axWindowIDs.isEmpty, !tabbedWindows.isEmpty else {
+            return group
+        }
+        if group.allSatisfy({ axWindowIDs.contains($0.windowID) }) { return group }
+
+        let byID = Dictionary(group.map { ($0.windowID, $0) }, uniquingKeysWith: { first, _ in first })
+        var quota: [String: Int] = [:]
+        for tabbed in tabbedWindows {
+            // 仅当标签栏按钮与当前可见标签页标题一致时才信任配额（避免无录屏权限空标题或终端标题格式差异误删）
+            guard let activeWindow = byID[tabbed.windowID],
+                  !activeWindow.title.isEmpty,
+                  tabbed.tabTitles.contains(activeWindow.title) else { return group }
+            for title in tabbed.tabTitles where !title.isEmpty {
+                quota[title, default: 0] += 1
+            }
+            quota[activeWindow.title, default: 0] -= 1
+        }
+
+        return group.filter { w in
+            if axWindowIDs.contains(w.windowID) { return true }
+            if onScreenIDs.contains(w.windowID) { return true }
+            switch spacePlacements[w.windowID] {
+            case .otherSpace, .noSpace, nil:
+                // 其他 Space 正常窗口、无 Space 归属（无法证明属于当前 Space 已核验标签组，可能是其他 Space 的隐藏标签）或归属未知时一律保留
+                return true
+            case .currentSpaceOnly:
+                guard !w.title.isEmpty else { return true }
+                // 同名候选超出配额时无法可靠区分活标签与幽灵，保守全部保留；仅过滤确属当前 Space 且无剩余隐藏标签配额（quota <= 0）的候选
+                return quota[w.title, default: 0] > 0
+            }
+        }
     }
 
     /// 按 App 分组纯逻辑（自测覆盖）：输入已按 MRU 排好的列表，输出同 pid 的窗口紧挨着，
@@ -182,20 +431,22 @@ enum WindowSwitcher {
 
     /// 当前桌面上的可见窗口（layer 0，z 序前到后 ≈ MRU）。
     static func visibleWindows() -> [WindowInfo] {
-        windows(options: visibleListOptions)
+        windowsWithMetadata(options: visibleListOptions).windows
     }
 
     /// 当前用户会话的全部普通 App 窗口，包括其他 Space/桌面和最小化窗口。
     /// `.optionAll` 会返回很多 0×0 helper/menu-bar 表面，因此统一做尺寸和 App 类型过滤。
     static func allWindows() -> [WindowInfo] {
-        windows(options: globalListOptions)
+        windowsWithMetadata(options: globalListOptions).windows
     }
 
-    private static func windows(options: CGWindowListOption) -> [WindowInfo] {
+    private static func windowsWithMetadata(options: CGWindowListOption) -> (windows: [WindowInfo], onScreenIDs: Set<CGWindowID>) {
         guard let list = CGWindowListCopyWindowInfo(options, kCGNullWindowID)
-                as? [[String: Any]] else { return [] }
+                as? [[String: Any]] else { return ([], []) }
         let myPid = getpid()
-        return list.compactMap { d in
+        var wins: [WindowInfo] = []
+        var onScreenIDs = Set<CGWindowID>()
+        for d in list {
             guard (d[kCGWindowLayer as String] as? Int) == 0,
                   let pid = d[kCGWindowOwnerPID as String] as? pid_t, pid != myPid,
                   let wid = d[kCGWindowNumber as String] as? CGWindowID,
@@ -203,10 +454,14 @@ enum WindowSwitcher {
                   let bounds = CGRect(dictionaryRepresentation: boundsDict as CFDictionary),
                   bounds.width >= 80, bounds.height >= 60,
                   let app = NSRunningApplication(processIdentifier: pid),
-                  app.activationPolicy == .regular, !app.isTerminated else { return nil }
-            return WindowInfo(pid: pid, windowID: wid,
-                              title: d[kCGWindowName as String] as? String ?? "")
+                  app.activationPolicy == .regular, !app.isTerminated else { continue }
+            if (d[kCGWindowIsOnscreen as String] as? NSNumber)?.boolValue == true {
+                onScreenIDs.insert(wid)
+            }
+            wins.append(WindowInfo(pid: pid, windowID: wid,
+                                   title: d[kCGWindowName as String] as? String ?? ""))
         }
+        return (wins, onScreenIDs)
     }
 
     // MARK: - 执行入口
@@ -293,28 +548,185 @@ enum WindowSwitcher {
     // MARK: - M5 v2 窗口选择器数据源与激活
 
     /// 选择器条目：CGWindowList 窗口 + 所属 App 的展示信息。
-    struct PickerEntry {
+    struct PickerEntry: Sendable {
         let window: WindowInfo
         let appName: String
         let bundleID: String?
     }
 
-    /// 选择器候选（z 序前到后 ≈ MRU）。
-    /// - currentAppOnly=true：只列 pid == frontPid 的窗口（范围「当前 App」）。
-    /// - false：当前用户会话的所有 App 窗口，跨全部 Space/桌面。
-    /// 返回 (条目, 默认选中下标)。条目按 App 分组、App 按最近使用排；默认选中=上一个用过的窗口。
-    static func pickerEntries(currentAppOnly: Bool, frontPid: pid_t?) -> (entries: [PickerEntry], selected: Int) {
-        let mruOrdered = orderByMRU(allWindows(), mru: currentMRU())
-            .filter { !currentAppOnly || $0.pid == frontPid }
+    /// 首帧无 AX 阻塞的选择器快照结果，供后台幽灵过滤与主线程视图增量对账复用。
+    struct PickerSnapshot: Sendable {
+        let entries: [PickerEntry]
+        let selected: Int
+        let mruOrdered: [WindowInfo]
+        let onScreenIDs: Set<CGWindowID>
+        let allWindowIDs: Set<CGWindowID>
+        let hiddenPIDs: Set<pid_t>
+    }
+
+    static let defaultGhostFilterBudget: TimeInterval = 0.15
+    private static let maxAXElementTimeout: Float = 0.08
+
+    /// 某 App 的候选集合是否需要幽灵过滤（至少存在多于 1 个窗口且包含不在屏的有标题窗口）。
+    static func needsGhostFilter(_ group: [WindowInfo], onScreenIDs: Set<CGWindowID>) -> Bool {
+        group.count > 1 && group.contains { !onScreenIDs.contains($0.windowID) && !$0.title.isEmpty }
+    }
+
+    /// 检查整批候选中是否存在需要后台触发幽灵过滤的非隐藏 App。
+    static func hasGhostFilterCandidates(
+        _ wins: [WindowInfo],
+        onScreenIDs: Set<CGWindowID>,
+        hiddenPIDs: Set<pid_t>
+    ) -> Bool {
+        var byPid: [pid_t: [WindowInfo]] = [:]
+        for w in wins where !hiddenPIDs.contains(w.pid) {
+            byPid[w.pid, default: []].append(w)
+        }
+        return byPid.values.contains { needsGhostFilter($0, onScreenIDs: onScreenIDs) }
+    }
+
+    /// 选择器首帧快照（纯 CGWindowList + MRU，不做任何同步 AX 查询，保证即时弹出）。
+    static func pickerSnapshot(currentAppOnly: Bool, frontPid: pid_t?) -> PickerSnapshot {
+        let snapshot = windowsWithMetadata(options: globalListOptions)
+        let allWindowIDs = Set(snapshot.windows.map(\.windowID))
+        let scoped = snapshot.windows.filter { !currentAppOnly || $0.pid == frontPid }
+        let mruOrdered = orderByMRU(scoped, mru: currentMRU())
         let grouped = groupByApp(mruOrdered)
+        var hiddenPIDs = Set<pid_t>()
         let entries: [PickerEntry] = grouped.compactMap { info in
             guard let app = NSRunningApplication(processIdentifier: info.pid) else { return nil }
+            if app.isHidden { hiddenPIDs.insert(info.pid) }
             return PickerEntry(window: info,
                                appName: app.localizedName ?? "未知应用",
                                bundleID: app.bundleIdentifier)
         }
         let kept = entries.map(\.window)
-        return (entries, defaultSelection(grouped: kept, mruOrdered: mruOrdered.filter { w in kept.contains { $0.windowID == w.windowID } }))
+        let selected = defaultSelection(
+            grouped: kept,
+            mruOrdered: mruOrdered.filter { w in kept.contains { $0.windowID == w.windowID } }
+        )
+        return PickerSnapshot(
+            entries: entries,
+            selected: selected,
+            mruOrdered: mruOrdered,
+            onScreenIDs: snapshot.onScreenIDs,
+            allWindowIDs: allWindowIDs,
+            hiddenPIDs: hiddenPIDs
+        )
+    }
+
+    /// 将后台幽灵过滤结果并入当前选择器列表；若无条目被删则返回 nil 避免无效刷新。
+    static func reconcileFilteredEntries(
+        currentEntries: [PickerEntry],
+        currentIndex: Int,
+        userNavigated: Bool,
+        filteredMRUOrder: [WindowInfo]
+    ) -> (entries: [PickerEntry], selected: Int)? {
+        let keptIDs = Set(filteredMRUOrder.map(\.windowID))
+        guard !currentEntries.allSatisfy({ keptIDs.contains($0.window.windowID) }) else { return nil }
+        let filteredEntries = currentEntries.filter { keptIDs.contains($0.window.windowID) }
+        let selected: Int
+        if userNavigated, currentEntries.indices.contains(currentIndex) {
+            let currentID = currentEntries[currentIndex].window.windowID
+            if let preserved = filteredEntries.firstIndex(where: { $0.window.windowID == currentID }) {
+                selected = preserved
+            } else {
+                selected = filteredEntries.isEmpty ? 0 : min(currentIndex, filteredEntries.count - 1)
+            }
+        } else {
+            let keptWindows = filteredEntries.map(\.window)
+            let filteredMRU = filteredMRUOrder.filter { w in keptWindows.contains { $0.windowID == w.windowID } }
+            selected = defaultSelection(grouped: keptWindows, mruOrdered: filteredMRU)
+        }
+        return (filteredEntries, selected)
+    }
+
+    /// 按 App 过滤当前 Space 下已关闭原生标签残留的幽灵窗口；跳过全在屏/无标题/单窗/隐藏/全跨 Space App，并遵守刷新总预算。
+    static func dropGhosts(
+        _ wins: [WindowInfo],
+        onScreenIDs: Set<CGWindowID>,
+        hiddenPIDs: Set<pid_t>? = nil,
+        budget: TimeInterval = defaultGhostFilterBudget,
+        now: () -> TimeInterval = { ProcessInfo.processInfo.systemUptime },
+        isCancelled: () -> Bool = { false },
+        hasWindowIDAPI: Bool = PrivateAXWindow.available,
+        hasSpaceAPI: Bool = SkyLightSpaces.available,
+        placementProvider: (CGWindowID) -> WindowSpacePlacement? = { SkyLightSpaces.placement(of: $0) },
+        axSnapshotProvider: (pid_t, TimeInterval) -> (windowIDs: Set<CGWindowID>, tabbedWindows: [TabbedAXWindow])? = { pid, remaining in
+            axWindowSnapshot(pid: pid, maxDuration: remaining)
+        }
+    ) -> [WindowInfo] {
+        guard hasWindowIDAPI, hasSpaceAPI else { return wins }
+        var byPid: [pid_t: [WindowInfo]] = [:]
+        var order: [pid_t] = []
+        for w in wins {
+            if byPid[w.pid] == nil { order.append(w.pid) }
+            byPid[w.pid, default: []].append(w)
+        }
+        let deadline = now() + max(0, budget)
+        var keep = Set<CGWindowID>()
+        for index in order.indices {
+            if isCancelled() {
+                for remIndex in index..<order.count {
+                    byPid[order[remIndex]]!.forEach { keep.insert($0.windowID) }
+                }
+                break
+            }
+            let pid = order[index]
+            let group = byPid[pid]!
+            let isHidden = hiddenPIDs?.contains(pid) ?? (NSRunningApplication(processIdentifier: pid)?.isHidden == true)
+            if isHidden || !needsGhostFilter(group, onScreenIDs: onScreenIDs) {
+                group.forEach { keep.insert($0.windowID) }
+                continue
+            }
+            if deadline - now() <= 0 {
+                // 刷新总预算耗尽后，保守保留尚未确认的全部条目
+                for remIndex in index..<order.count {
+                    byPid[order[remIndex]]!.forEach { keep.insert($0.windowID) }
+                }
+                break
+            }
+            var placements: [CGWindowID: WindowSpacePlacement] = [:]
+            var hasSuspectCandidate = false
+            for w in group where !onScreenIDs.contains(w.windowID) && !w.title.isEmpty {
+                if let placement = placementProvider(w.windowID) {
+                    placements[w.windowID] = placement
+                    if placement == .currentSpaceOnly {
+                        hasSuspectCandidate = true
+                    }
+                }
+            }
+            guard hasSuspectCandidate else {
+                group.forEach { keep.insert($0.windowID) }
+                continue
+            }
+            let rawRemaining = deadline - now()
+            guard rawRemaining > 0, !isCancelled() else {
+                for remIndex in index..<order.count {
+                    byPid[order[remIndex]]!.forEach { keep.insert($0.windowID) }
+                }
+                break
+            }
+            let remaining = min(budget, rawRemaining)
+            guard let snapshot = axSnapshotProvider(pid, remaining),
+                  !snapshot.windowIDs.isEmpty,
+                  !snapshot.tabbedWindows.isEmpty,
+                  !group.allSatisfy({ snapshot.windowIDs.contains($0.windowID) }) else {
+                group.forEach { keep.insert($0.windowID) }
+                continue
+            }
+            filterGroupWindows(
+                group,
+                axWindowIDs: snapshot.windowIDs,
+                tabbedWindows: snapshot.tabbedWindows,
+                onScreenIDs: onScreenIDs,
+                spacePlacements: placements,
+                hasWindowIDAPI: true,
+                hasSpaceAPI: true,
+                isAppHidden: false
+            ).forEach { keep.insert($0.windowID) }
+        }
+        return wins.filter { keep.contains($0.windowID) }
     }
 
     /// 激活指定窗口：app 前置 + 按 ID/标题/标签精确定位（复用全局切换的成熟逻辑）。
@@ -533,5 +945,71 @@ enum SkyLightFocus {
         bytes[0x08] = 0x02
         _ = symbols.post(&psn, bytes)
         return true
+    }
+}
+
+enum WindowSpacePlacement: Equatable, Sendable {
+    /// 至少归属一个非当前活跃 Space（其他桌面、非当前全屏或全桌面置顶窗口）。
+    case otherSpace
+    /// 仅归属当前活跃 Space（不在其他 Space）。
+    case currentSpaceOnly
+    /// 不归属任何 Space（如被 order-out 的原生隐藏标签页或已关闭标签残留窗口）。
+    case noSpace
+}
+
+/// SkyLight / CoreGraphics 窗口 Space 归属查询（dlsym 动态解析，符号缺失时返回 nil 保守保留所有窗口）。
+enum SkyLightSpaces {
+    typealias MainConnectionFn = @convention(c) () -> UInt32
+    /// CoreFoundation Copy 语义返回 +1 引用，使用 Unmanaged + takeRetainedValue 防止泄漏。
+    typealias CopySpacesForWindowsFn = @convention(c) (UInt32, Int32, CFArray) -> Unmanaged<CFArray>?
+
+    static let currentSpacesMask: Int32 = 5   // kCGSSpaceIncludesCurrent | kCGSSpaceIncludesUser
+    static let otherSpacesMask: Int32 = 6     // kCGSSpaceIncludesOthers  | kCGSSpaceIncludesUser
+
+    struct Symbols {
+        let mainConnection: MainConnectionFn
+        let copySpacesForWindows: CopySpacesForWindowsFn
+    }
+
+    static func loadSymbols(
+        open: (String) -> UnsafeMutableRawPointer? = { dlopen($0, RTLD_LAZY) },
+        symbol: (UnsafeMutableRawPointer, String) -> UnsafeMutableRawPointer? = { dlsym($0, $1) }
+    ) -> Symbols? {
+        let libraries = [
+            "/System/Library/PrivateFrameworks/SkyLight.framework/SkyLight",
+            "/System/Library/Frameworks/CoreGraphics.framework/CoreGraphics",
+        ]
+        for path in libraries {
+            guard let handle = open(path) else { continue }
+            let connSym = symbol(handle, "CGSMainConnectionID") ?? symbol(handle, "SLSMainConnectionID")
+            let copySym = symbol(handle, "CGSCopySpacesForWindows") ?? symbol(handle, "SLSCopySpacesForWindows")
+            if let connSym, let copySym {
+                return Symbols(
+                    mainConnection: unsafeBitCast(connSym, to: MainConnectionFn.self),
+                    copySpacesForWindows: unsafeBitCast(copySym, to: CopySpacesForWindowsFn.self)
+                )
+            }
+        }
+        return nil
+    }
+
+    private static let defaultSymbols: Symbols? = loadSymbols()
+    static var available: Bool { defaultSymbols != nil }
+
+    static func placement(of windowID: CGWindowID, symbols: Symbols? = defaultSymbols) -> WindowSpacePlacement? {
+        guard let symbols else { return nil }
+        let cid = symbols.mainConnection()
+        guard cid != 0 else { return nil }
+        let query = [NSNumber(value: windowID)] as CFArray
+        guard let otherRef = symbols.copySpacesForWindows(cid, otherSpacesMask, query)?.takeRetainedValue()
+        else { return nil }
+        if CFArrayGetCount(otherRef) > 0 { return .otherSpace }
+        guard let currentRef = symbols.copySpacesForWindows(cid, currentSpacesMask, query)?.takeRetainedValue()
+        else { return nil }
+        if CFArrayGetCount(currentRef) > 0 { return .currentSpaceOnly }
+        // 两次查询之间活跃 Space 可能变化，因此返回 .noSpace 前需再次确认其他 Space 归属。
+        guard let recheckRef = symbols.copySpacesForWindows(cid, otherSpacesMask, query)?.takeRetainedValue()
+        else { return nil }
+        return CFArrayGetCount(recheckRef) > 0 ? .otherSpace : .noSpace
     }
 }
