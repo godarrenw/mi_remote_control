@@ -1340,6 +1340,22 @@ enum SelfTest {
                    "断连后的新 START 可以启动并结束新会话")
         }
 
+        do {
+            let url = FileManager.default.temporaryDirectory
+                .appendingPathComponent("miremote-selftest-\(UUID().uuidString).wav")
+            defer { try? FileManager.default.removeItem(at: url) }
+            let sink = TeeSink([WAVSink(url: url)])
+            sink.streamStarted(sampleRate: 16000)
+            sink.write([12])
+            sink.streamStopped()
+            let completed = try? Data(contentsOf: url)
+            sink.streamStarted(sampleRate: 16000)
+            sink.write([42, 43])
+            sink.streamAborted()
+            expect(completed?.count == 46 && (try? Data(contentsOf: url)) == completed,
+                   "中断语音流保留上一段完整 WAV")
+        }
+
         print(failures == 0 ? "SELF-TEST PASS" : "SELF-TEST FAIL (\(failures))")
         return failures == 0 ? 0 : 1
     }

@@ -373,7 +373,7 @@ final class VoiceBridgeApp: ATVVBridgeDelegate {
     func atvvDisconnected(error: String?) {
         log("断开连接\(error.map { ": \($0)" } ?? "")（自动重连中）")
         // 断连可能先于 STOP。沿用语音结束路径清理本次会话，允许重连后的 START 读取新模式。
-        if cfgLock.withLock({ sessionActive }) { atvvVoiceStopped() }
+        if cfgLock.withLock({ sessionActive }) { endVoiceSession(aborted: true) }
         onConnection?(false, nil)
     }
 
@@ -417,6 +417,10 @@ final class VoiceBridgeApp: ATVVBridgeDelegate {
     private var triggered = false
 
     func atvvVoiceStopped() {
+        endVoiceSession(aborted: false)
+    }
+
+    private func endVoiceSession(aborted: Bool) {
         log("语音结束")
         onVoiceActive?(false)
         pendingMicSwitch = false
@@ -440,7 +444,13 @@ final class VoiceBridgeApp: ATVVBridgeDelegate {
             restoreWork = work
             DispatchQueue.global().asyncAfter(deadline: .now() + 1.2, execute: work)
         }
-        if didRouteAudio { sink.streamStopped() }
+        if didRouteAudio {
+            if aborted {
+                sink.streamAborted()
+            } else {
+                sink.streamStopped()
+            }
+        }
     }
 
     /// 服务停止兜底：语音会话仍在进行时按锁存状态强制收尾
