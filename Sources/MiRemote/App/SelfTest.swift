@@ -1312,6 +1312,20 @@ enum SelfTest {
             remoteMic.atvvVoiceStopped()
             expect(remoteSink.startCount == 1 && remoteSink.writeCount == 1 && remoteSink.stopCount == 1,
                    "遥控器麦克风模式保留 PCM sink 完整生命周期")
+
+            remoteMic.atvvVoiceStarted()
+            remoteMic.configureVoiceMode(routeRemoteAudio: false, switchInput: false, doubao: false)
+            remoteMic.atvvVoiceStarted()
+            remoteMic.atvvAudioFrame(Data([0x00]), sync: nil)
+            remoteMic.atvvVoiceStopped()
+            expect(remoteSink.startCount == 2 && remoteSink.writeCount == 2 && remoteSink.stopCount == 2,
+                   "切换模式后的重复 START 保留当前会话路由并对称停止")
+
+            remoteMic.atvvVoiceStarted()
+            remoteMic.atvvAudioFrame(Data([0x00]), sync: nil)
+            remoteMic.atvvVoiceStopped()
+            expect(remoteSink.startCount == 2 && remoteSink.writeCount == 2 && remoteSink.stopCount == 2,
+                   "下一次语音会话采用更新后的麦克风模式")
         }
 
         print(failures == 0 ? "SELF-TEST PASS" : "SELF-TEST FAIL (\(failures))")

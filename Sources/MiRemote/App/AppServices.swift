@@ -376,27 +376,32 @@ final class VoiceBridgeApp: ATVVBridgeDelegate {
     }
 
     func atvvVoiceStarted() {
-        log("语音开始")
-        onVoiceActive?(true)
-        restoreWork?.cancel()
-        restoreWork = nil
         // 会话锁存：本会话按此刻的配置执行并记录实际做过的操作，
         // 结束/stop 只按锁存值对称回滚（会话中途改配置不影响本会话清理）。
-        let (wantAudio, wantSwitch, wantDoubao): (Bool, Bool, Bool) = {
+        let session = { () -> (Bool, Bool, Bool)? in
             cfgLock.lock(); defer { cfgLock.unlock() }
+            guard !sessionActive else { return nil }
             sessionActive = true
             sessionRoutedRemoteAudio = _routeRemoteAudio
             sessionSwitchedMic = false   // 真正切换后才置位，见 atvvAudioFrame 的 pendingMicSwitch 分支
             sessionDoubao = _doubao
+            triggered = false
             return (_routeRemoteAudio, _switchInput, _doubao)
         }()
+        guard let (wantAudio, wantSwitch, wantDoubao) = session else { return }
+
+        log("语音开始")
+        onVoiceActive?(true)
+        let hadPendingMicRestore = restoreWork != nil
+        restoreWork?.cancel()
+        restoreWork = nil
         // 抖动幽灵会话（有 START/STOP 但零音频帧）不做任何有副作用的操作：
         // 麦克风切换和豆包触发一样，等第一个真实音频帧到达再执行——否则遥控器
         // BLE START/STOP 每次抖动都会拿系统默认输入设备开刀一次，Bluetooth 耳机
         // 据此重新协商音频 profile，每次都炸出一下可闻的杂音。
         pendingMicSwitch = wantAudio && wantSwitch
         pendingTrigger = wantDoubao
-        cfgLock.lock(); triggered = false; cfgLock.unlock()
+        if hadPendingMicRestore && !pendingMicSwitch { DefaultInput.restore() }
         if wantAudio {
             decoder.reset(predictor: 0, stepIndex: 0)
             post.reset()
