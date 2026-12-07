@@ -256,11 +256,11 @@ final class AudioBridge: PCMSink, @unchecked Sendable {
         // S10：先绑定目标输出设备，再读取输出格式——绑定会改变 outputNode 的当前设备，
         // 其采样率随之变化，必须在绑定之后读取才拿到目标设备的真实采样率。
         if let name = deviceName {
-            if let deviceID = CoreAudioDevices.findOutputDevice(namePrefix: name) {
-                try bindOutputDevice(deviceID)
-            } else {
-                NSLog("[AudioBridge] 未找到输出设备 \"\(name)\"，回退系统默认输出")
+            guard let deviceID = CoreAudioDevices.findOutputDevice(namePrefix: name) else {
+                throw NSError(domain: "AudioBridge", code: -3,
+                              userInfo: [NSLocalizedDescriptionKey: "未找到输出设备 \(name)"])
             }
+            try bindOutputDevice(deviceID)
         }
 
         let output = engine.outputNode

@@ -221,7 +221,7 @@ struct VoicePage: View {
         SettingsGroup(title: "链路自检") {
             if model.voiceMode == .remoteMic {
                 checkRow(light: availableBridgeNames.contains(bridgeName) ? .ok : .bad,
-                         title: "虚拟声卡 \(bridgeName)",
+                         title: "检测虚拟声卡设备 \(bridgeName)",
                          fix: "确认设备已在「音频 MIDI 设置」中显示输入和输出。")
                 RowDivider()
             }
