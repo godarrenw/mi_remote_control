@@ -10,7 +10,7 @@ MiRemote：小米蓝牙遥控器 2 Pro → macOS 全能控制台。Swift 6，零
 ./build.sh                       # swiftc 直编 → .build/miremote（RELEASE=1 开 -O）
 .build/miremote --self-test      # 全部测试（唯一测试入口，必须全绿）
 .build/miremote --ui-preview     # 只起 GUI，不装 hidutil 映射、不抢键盘、不连蓝牙
-.build/miremote --doctor         # 环境体检 + 残留清理（只读子命令，不受单实例锁限制）
+.build/miremote --doctor         # 环境体检（只读子命令，不受单实例锁限制）
 .build/miremote --verbose --keys --doubao   # CLI 服务模式：完整跑按键+语音，盯日志
 .build/miremote --run-action '{"type":"key_stroke","key":"return"}'   # 单条动作冒烟
 bash -n scripts/*.sh             # 改了打包脚本后的语法闸门
@@ -42,31 +42,24 @@ XCTest/Swift Testing，所以测试是**编进二进制**、用 `--self-test` �
 两条链路在代码里完全独立，**互相不能有依赖**：
 
 ```
-按键：hidutil 内核重映射 → 中转键 → CGEventTap 捕获吞掉 → RemoteKey
+按键：被动 IOHID 读取原始 usage → RemoteKey（另以设备限定 hidutil 映射抑制原生动作）
       → MappingEngine（层/tap/hold/double/手势/per-app） → Action → ActionRunner
 语音：ATVVBridge（CoreBluetooth 状态机） → ADPCMDecoder → PCMSink
       → AudioBridge（AVAudioEngine） → BlackHole 2ch → 输入法出字
 ```
 
-### 按键接管的三条铁律（实机换来的，别回退）
+### 按键监听与设备映射
 
-1. **macOS 禁止用户态 seize 蓝牙 HID 键盘**（`0xE00002C1`）。历史上 `HIDEngine` 先试
-   seize 再降级重开，导致 IOHID 回调永远零事件。现在是纯监听模式，**不要重新引入 seize 路径**。
-2. 有副作用的键先经 `hidutil` 重映射到系统零默认行为的中转键（F13–F20 / 小键盘 Clear·除·乘，
-   表在 `HID/KeyRemapper.swift`），再由 `CGEventTap` 反查回 `RemoteKey`。F21–F24 在 macOS
-   没有虚拟键码，映过去不产事件，不可用。
-3. **返回键 usage `0xF1` 不进 hidutil 表**（超出标准键盘 usage 范围，系统本来就忽略它），
-   它走 `HIDEngine` 的 IOHID 监听通道直接读——这是唯一还在用 IOHID 的键。
-
-方向键在 `TapEngine` 里按 `MappingEngine` 的快照三态分流：纯原生场景就地改写回方向键
-keycode 放行（保住系统 autorepeat 与零延迟），层/手势场景才吞掉喂引擎。
-
-进程退出必须清空 hidutil 映射，否则污染真键盘（`hidutil property --set '{"UserKeyMapping":[]}'` 可手动恢复）。
+1. IOHIDManager 以被动方式打开。实机测试中，蓝牙 HID 的 seize 失败后重开会失去按键回调。
+2. KeyRemapper 将 12 个标准 usage 设备限定映射到 F21。实机探针确认 IOHID 仍读到原始 usage，
+   系统不产生 F21 键事件。返回键 0xF1 直接由 IOHID 读取。
+3. IOHID 打开、授权和设备映射读回均成功后才开放动作入口。基础方向键由 MappingEngine 有界连发。
+   暂停、设备移除、休眠、撤权和退出先关闭输入入口，再恢复设备映射。强制终止后可断开并重新连接遥控器。
 
 ### 基础态（层 0）的按键保护
 
 DESIGN §3.1b 的「内容操作」原则：基础态方向=光标、返回=删除、OK=确认，profile 不得改写。
-实现在 `MappingEngine.fireTap` / `doubleAction` / `publishTapRoute`，**不是**普通的绑定查表——
+实现在 `MappingEngine.fireTap` / `doubleAction` / `handleBaseArrow`，**不是**普通的绑定查表——
 改这里前先读 `overlayDeclared` 的注释。
 
 唯一例外是 **OK 的短按**：per-app profile 显式声明时放行（语义仍是「确认/发送」，
@@ -92,7 +85,7 @@ DESIGN §3.1b 的「内容操作」原则：基础态方向=光标、返回=删�
 MRU）。`App/main.swift` 只做参数解析、单实例锁与 CLI/GUI 分流；GUI 走 `UI/GUIAppDelegate.swift`。
 
 单实例锁在**参数解析之后**获取：`--help` / `--doctor` / `--self-test` / `--login-item status`
-等只读子命令必须能在 GUI 运行时随时执行，不得争用 hidutil / CGEventTap。
+等只读子命令必须能在 GUI 运行时随时执行，不得争用 遥控器设备映射。
 
 浮层（窗口选择器 / 系统功能菜单 / 教程 / App 轮盘，均在 `UI/OverlayCenter.swift`）打开时，
 `MappingEngine.setOverlayCapture` 把遥控键路由给浮层而非动作——这是 uiCapture 路由态。
@@ -136,9 +129,6 @@ CI（`.github/workflows/ci.yml`，macos-26）= `./build.sh` + `--self-test`，FA
 
 ## 已知限制
 
-- **Secure Input**：密码输入期间 CGEventTap 被系统旁路而 hidutil 映射仍生效，遥控器方向键会
-  以中转键泄漏进前台（真键盘不受影响）。v1 接受；未来可轮询 `IsSecureEventInputEnabled()`
-  在此期间临时卸载方向键映射。
 - 未做 Apple 公证：每次升级需重新授予输入监控 / 辅助功能（配置不丢失）。
 - 官方「小米遥控器助手」与本程序不能同时运行（抢 ATVV / HID）。
 - BlackHole / 豆包输入法 / 具体 App 缺失时对应功能自动降级，按键映射不受影响。

@@ -17,9 +17,18 @@ Xcode。CLT 自带的 Swift 6 就能编译。
 .build/miremote --doctor      # 环境体检
 ```
 
-> 用 `./build.sh` 而不是 `swift build`：CLT 不带 XCTest/Swift Testing，测试是编进
-> 二进制、用 `--self-test` 跑的；`build.sh` 还会用 `-sectcreate` 把 Info.plist
-> 嵌进二进制（CLI 用 CoreBluetooth 必需）。
+使用 `./build.sh` 构建可直接运行的 CLI，它会把蓝牙权限说明嵌进二进制。
+使用 Xcode 工具链时，运行 `swift test --disable-xctest` 执行 Swift Testing 单元测试。
+仅安装 Command Line Tools 时，需要显式指定随工具链提供的框架和宏插件路径。
+
+```bash
+developer_dir="$(xcode-select -p)"
+frameworks="$developer_dir/Library/Developer/Frameworks"
+swift test --disable-xctest \
+  -Xswiftc -F -Xswiftc "$frameworks" \
+  -Xswiftc -plugin-path -Xswiftc "$developer_dir/usr/lib/swift/host/plugins/testing" \
+  -Xlinker -rpath -Xlinker "$frameworks"
+```
 
 改动运行时行为后，请确保 `--self-test` 仍然全绿。
 

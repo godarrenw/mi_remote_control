@@ -233,10 +233,10 @@ enum SelfTest {
 
         // M2 模块自测
         expect(MappingEngine.selfCheck(), "MappingEngine 状态机自测")
-        expect(MappingEngine.tapRouteSelfCheck(), "M3 方向键分流快照/判定自测")
+        expect(MappingEngine.directionRepeatSelfCheck(), "方向键连发与权限失效自测")
         expect(ActionRunner.selfCheck(), "ActionRunner 键表/修饰位自测")
         expect(WorkspaceActions.selfCheck(), "WorkspaceActions 工作区动作目录自测")
-        expect(Set(KeyRemapper.table.map(\.key)).isSuperset(of: [.volUp, .volDown]),
+        expect(Set(KeyRemapper.entries.map(\.src)).isSuperset(of: [0x700000080, 0x700000081]),
                "音量键进入映射引擎（基础音量 / AI 数字 2、3）")
 
         // M4-1. Action JSON 编解码往返（全部新旧 case）
@@ -515,54 +515,6 @@ enum SelfTest {
                    "含未知动作的整份配置解码失败（触发 main 回退默认配置）")
         }
 
-        // 加固-2. hidutil UserKeyMapping 输出解析（install 保存前值 / uninstall 恢复用）
-        do {
-            expect(KeyRemapper.parseUserKeyMapping("")?.isEmpty == true, "空输出 → 空映射")
-            expect(KeyRemapper.parseUserKeyMapping("RegistryID  Key  Value\n100001209 UserKeyMapping (null)\n")?.isEmpty == true,
-                   "(null) → 空映射")
-            expect(KeyRemapper.parseUserKeyMapping("100001209 UserKeyMapping (\n)\n")?.isEmpty == true,
-                   "空数组 → 空映射")
-            // 实机 --get 输出原样（含表头、缩进）
-            let sample = """
-            RegistryID  Key                   Value
-            100001209   UserKeyMapping   (
-                    {
-                    HIDKeyboardModifierMappingDst = 30064771177;
-                    HIDKeyboardModifierMappingSrc = 30064771146;
-                },
-                    {
-                    HIDKeyboardModifierMappingDst = 30064771178;
-                    HIDKeyboardModifierMappingSrc = 30064771173;
-                }
-            )
-            """
-            let pairs = KeyRemapper.parseUserKeyMapping(sample)
-            expect(pairs?.count == 2
-                   && pairs?[0].src == 30064771146 && pairs?[0].dst == 30064771177
-                   && pairs?[1].src == 30064771173 && pairs?[1].dst == 30064771178,
-                   "plist 风格条目解析", "\(String(describing: pairs))")
-            expect(KeyRemapper.parseUserKeyMapping("hidutil: unexpected error") == nil,
-                   "无法识别输出 → nil（解析失败，按空映射恢复并记日志）")
-            expect(KeyRemapper.parseUserKeyMapping("( { HIDKeyboardModifierMappingSrc = 1; } )") == nil,
-                   "条目缺 Dst → nil（解析失败）")
-        }
-
-        // 终审-1. hidutil 映射在位判据：完整 (src,dst) 对比（缺失/错目标/同源重复都不算在位）。
-        do {
-            let good = KeyRemapper.expectedMappingPairs
-            expect(KeyRemapper.mappingSatisfied(good), "映射在位：完整正确表 → true")
-            expect(KeyRemapper.mappingSatisfied(good + [((0x700000000 as UInt64) + 0x999, (0x700000000 as UInt64) + 0x998)]),
-                   "映射在位：额外第三方条目不影响判定")
-            expect(!KeyRemapper.mappingSatisfied(Array(good.dropFirst())),
-                   "映射在位：缺一条 → false")
-            var wrongDst = good
-            wrongDst[0].dst &+= 1
-            expect(!KeyRemapper.mappingSatisfied(wrongDst),
-                   "映射在位：目标被改错 → false（健康检查会修复）")
-            expect(!KeyRemapper.mappingSatisfied(good + [(good[0].src, good[0].dst &+ 1)]),
-                   "映射在位：同源冲突重复条目 → false")
-        }
-
         // 终审-2. 单实例锁 owner 信息解析（GUI/CLI 分流提示的判定依据）。
         do {
             let owner = HealthMonitor.parseLockOwner(Data(#"{"pid":1234,"mode":"cli"}"#.utf8))
@@ -572,47 +524,6 @@ enum SelfTest {
             if let data = try? JSONEncoder().encode(HealthMonitor.LockOwner(pid: getpid(), mode: "gui")) {
                 expect(HealthMonitor.parseLockOwner(data)?.mode == "gui", "锁 owner 编码往返")
             } else { expect(false, "锁 owner 编码往返") }
-        }
-
-        // 终审-3. 健康态三态化：映射查询失败 ≠ 缺失（保留旧值 + degraded 提示）。
-        do {
-            var s = HealthSources(keysEnabled: true, bleConnected: true, tapAlive: true,
-                                  mappingInstalled: true, accessibilityGranted: true,
-                                  inputMonitoringGranted: true)
-            s.mappingQueryFailed = true
-            if case .degraded(let why) = HealthMonitor.computeOverall(s) {
-                expect(why.count == 1 && why[0].contains("查询失败"),
-                       "健康态：查询失败 → degraded 提示（映射仍按在位算）", "\(why)")
-            } else {
-                expect(false, "健康态：查询失败应为 degraded",
-                       HealthMonitor.describe(HealthMonitor.computeOverall(s)))
-            }
-            s.suspended = true
-            if case .degraded(let why) = HealthMonitor.computeOverall(s) {
-                expect(why.allSatisfy { !$0.contains("查询失败") }, "健康态：暂停期间不报查询失败", "\(why)")
-            }
-        }
-
-        // 终审-4. 方向键分流：鼠标模式捕获态 → 吞给引擎（MouseMode 消费），autorepeat 吞弃。
-        do {
-            var r = TapRoute()
-            r.nativeDirections = [.up, .down, .left, .right]
-            expect(KeyRemapper.directionVerdict(key: .up, isRepeat: false, route: r) == .rewrite(126),
-                   "鼠标模式关闭：方向仍原生改写")
-            r.mouseCapture = true
-            expect(KeyRemapper.directionVerdict(key: .up, isRepeat: false, route: r) == .engine,
-                   "鼠标模式：方向 → engine")
-            expect(KeyRemapper.directionVerdict(key: .up, isRepeat: true, route: r) == .drop,
-                   "鼠标模式：autorepeat → drop")
-            r.mouseCapture = false
-            r.systemUICapture = true
-            expect(KeyRemapper.directionVerdict(key: .left, isRepeat: false, route: r) == .engine
-                   && KeyRemapper.directionVerdict(key: .right, isRepeat: true, route: r) == .drop,
-                   "调度中心模式：方向 → engine，autorepeat → drop")
-            var ui = r
-            ui.uiCapture = true
-            expect(KeyRemapper.directionVerdict(key: .up, isRepeat: false, route: ui) == .engine,
-                   "浮层捕获优先级不受鼠标位影响")
         }
 
         // 终审-5. 宏 delay 解码限界：负数拒绝、超大 clamp 到 60s（防 useconds_t trap）。
@@ -627,7 +538,7 @@ enum SelfTest {
                        == .delay(ms: 0), "宏 delay 0 合法")
         }
 
-        // 加固-3. resetInputState：清瞬时层/OK 物理态/在途定时器（设备移除/睡眠/tap 失效恢复路径）
+        // 加固-3. resetInputState：清瞬时层/OK 物理态/在途定时器（设备移除/睡眠/监听失效恢复路径）
         expect(MappingEngine.resetSelfCheck(), "MappingEngine resetInputState 自测")
         expect(MappingEngine.escapeHatchSelfCheck(), "全局逃生键（长按菜单 1.5s）自测")
         expect(MappingEngine.suspendSelfCheck(), "暂停遥控 suspend/resume 状态机自测")
@@ -637,7 +548,7 @@ enum SelfTest {
             var s = HealthSources()
             s.keysEnabled = true
             s.bleConnected = true
-            s.tapAlive = false          // 暂停期间 tap/映射不按故障判定
+            s.listenerAlive = false          // 暂停期间 监听/映射不按故障判定
             s.mappingInstalled = false
             s.suspended = true
             if case .degraded(let why) = HealthMonitor.computeOverall(s) {
@@ -647,13 +558,8 @@ enum SelfTest {
             }
             s.suspended = false
             if case .broken = HealthMonitor.computeOverall(s) {} else {
-                expect(false, "健康态：恢复后 tap 失效重新按故障判定")
+                expect(false, "健康态：恢复后监听失效重新按故障判定")
             }
-            expect(!TapEngine.shouldAutoReinstall(suspended: true, tapEnabled: true, mappingInstalled: false)
-                   && TapEngine.shouldAutoReinstall(suspended: false, tapEnabled: true, mappingInstalled: false)
-                   && !TapEngine.shouldAutoReinstall(suspended: false, tapEnabled: true, mappingInstalled: true)
-                   && !TapEngine.shouldAutoReinstall(suspended: false, tapEnabled: false, mappingInstalled: false),
-                   "TapEngine 自动重装判据：暂停/在位/无 tap 一律豁免")
         }
 
         // M6-1. EnvironmentCheck API 健全性：只断言可调用不崩、返回结构完整，
@@ -708,7 +614,7 @@ enum SelfTest {
 
         // 稳定性-1. HealthMonitor.computeOverall 四源汇聚纯逻辑
         do {
-            var s = HealthSources(keysEnabled: true, bleConnected: true, tapAlive: true,
+            var s = HealthSources(keysEnabled: true, bleConnected: true, listenerAlive: true,
                                   mappingInstalled: true, accessibilityGranted: true,
                                   inputMonitoringGranted: true)
             expect(HealthMonitor.computeOverall(s) == .healthy, "健康态：四源全好 → healthy")
@@ -716,23 +622,23 @@ enum SelfTest {
             if case .degraded(let why) = HealthMonitor.computeOverall(s) {
                 expect(why.count == 1 && why[0].contains("蓝牙"), "健康态：BLE 断开 → degraded(蓝牙)", "\(why)")
             } else { expect(false, "健康态：BLE 断开 → degraded") }
-            s.tapAlive = false
+            s.listenerAlive = false
             if case .broken(let why) = HealthMonitor.computeOverall(s) {
-                expect(why.contains(where: { $0.contains("CGEventTap") }), "健康态：tap 失效 → broken", "\(why)")
-            } else { expect(false, "健康态：tap 失效 → broken") }
-            s = HealthSources(keysEnabled: false, bleConnected: true, tapAlive: false,
+                expect(why.contains(where: { $0.contains("IOHID") }), "健康态：监听失效 → broken", "\(why)")
+            } else { expect(false, "健康态：监听失效 → broken") }
+            s = HealthSources(keysEnabled: false, bleConnected: true, listenerAlive: false,
                               mappingInstalled: false, accessibilityGranted: true,
                               inputMonitoringGranted: true)
-            expect(HealthMonitor.computeOverall(s) == .healthy, "健康态：未启用按键模式时 tap/映射不参与判定")
+            expect(HealthMonitor.computeOverall(s) == .healthy, "健康态：未启用按键模式时监听/映射不参与判定")
             s.accessibilityGranted = false
             if case .broken = HealthMonitor.computeOverall(s) {
                 expect(true, "健康态：辅助功能撤权 → broken")
             } else { expect(false, "健康态：辅助功能撤权 → broken") }
-            s = HealthSources(keysEnabled: true, bleConnected: true, tapAlive: true,
+            s = HealthSources(keysEnabled: true, bleConnected: true, listenerAlive: true,
                               mappingInstalled: false, accessibilityGranted: true,
                               inputMonitoringGranted: true)
             if case .degraded(let why) = HealthMonitor.computeOverall(s) {
-                expect(why.contains(where: { $0.contains("中转映射") }), "健康态：映射缺失 → degraded(映射)", "\(why)")
+                expect(why.contains(where: { $0.contains("F21 映射") }), "健康态：映射缺失 → degraded(映射)", "\(why)")
             } else { expect(false, "健康态：映射缺失 → degraded") }
         }
 

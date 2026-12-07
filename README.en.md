@@ -48,8 +48,8 @@ are two independent channels — perfect for a Mac to fully take over.
   agent, menu = Shift+Tab; tailored to AI coding agents' confirmation flow.
 - **Window switcher** — the menu key pops an overlay; left/right selects a window, up/down
   widens the scope (current app → all apps), OK confirms, back closes.
-- **Self-healing health checks** — `--doctor` diagnoses and fixes common issues with
-  permissions, BlackHole, and leftover key mappings in one shot.
+- **Health checks** — `--doctor` checks permissions, remote connection, device mappings,
+  and BlackHole.
 - **Preset library** — built-in profiles for Ghostty / WeChat / browsers / video players,
   with an overlay-inheritance model, one-click import, and JSON export for sharing.
 - **Zero dependencies** — all native frameworks (CoreBluetooth / IOKit / CoreGraphics /
@@ -65,8 +65,8 @@ are two independent channels — perfect for a Mac to fully take over.
                 │
 ┌───────────────▼─── MiRemote ──────────────────────────┐
 │ HIDEngine        CoreBluetooth/ATVV                    │
-│ (hidutil relay    (handshake→ADPCM decode→PCM)         │
-│  + CGEventTap)         │                               │
+│ (passive IOHID)   (handshake→ADPCM decode→PCM)         │
+│      │                 │                               │
 │      │                 │                               │
 │ MappingEngine     AudioBridge                          │
 │ (layers/hold/dbl/  (PCM→BlackHole virtual device)      │
@@ -78,10 +78,10 @@ are two independent channels — perfect for a Mac to fully take over.
 └────────────────────────────────────────────────────────┘
 ```
 
-On the BLE link, keys and voice are two non-interfering channels: keys go over standard HID,
-remapped at the device level with `hidutil` to a side-effect-free relay key, then captured and
-parsed by a `CGEventTap`; voice goes over the ATVV private GATT service, connected directly by
-CoreBluetooth without the system taking it over. See [DESIGN.md](DESIGN.md) (Chinese).
+The passive IOHID listener reads the remote’s raw key usages. A device-scoped hidutil map sends
+standard remote keys to F21 to suppress their default system actions. Base directions move the
+cursor on press and use a bounded repeat while held. Voice uses its own ATVV GATT connection
+through CoreBluetooth.
 
 ## Quick start
 
@@ -147,14 +147,9 @@ virtual audio device to feed the IME as a microphone. After installing
 [BlackHole 2ch](https://existential.audio/blackhole/) (free), set the microphone to BlackHole 2ch
 in the Doubao IME. It is not set as the system default device and does not affect normal calls.
 
-**Remote/keyboard keys misbehaving after quitting?** MiRemote clears the `hidutil` relay mapping
-on quit; if an abnormal exit leaves it behind, run
-`hidutil property --set '{"UserKeyMapping":[]}'` in a terminal to restore.
-
-**D-pad drops characters during Secure Input?** Known limitation: during password entry (Secure
-Event Input) the system bypasses `CGEventTap` but the `hidutil` mapping still applies, so the
-remote's D-pad may leak the relay key into the foreground (a real keyboard is unaffected). v1
-accepts this limitation.
+**Remote keys misbehaving after a force quit?** A normal exit restores the device mapping
+and preserves existing third-party entries. If a force quit leaves the F21 mapping behind,
+disconnect and reconnect the Bluetooth remote to recreate its HID service.
 
 ## Install (distribution build)
 

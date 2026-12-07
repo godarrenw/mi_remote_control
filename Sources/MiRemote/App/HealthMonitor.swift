@@ -13,23 +13,20 @@ enum HealthState: Equatable {
 
 /// 四项健康源的快照（纯值类型，computeOverall 为纯函数，便于 self-test）。
 struct HealthSources: Equatable {
-    /// 按键模式（--keys）是否启用：未启用时 tap/映射两项不参与判定。
+    /// 按键模式（--keys）是否启用：未启用时监听/映射两项不参与判定。
     var keysEnabled = false
     /// BLE 连接态（ATVVBridge delegate 事件经 main 喂入）。
     var bleConnected = false
-    /// CGEventTap 存活（TapEngine 的 hidSeizeState 回调喂入，30s 健康检查已在 TapEngine 内）。
-    var tapAlive = false
-    /// hidutil 中转映射在位（周期 --get 校验）。
+    /// IOHID 监听已打开。
+    var listenerAlive = false
+    /// hidutil F21 映射在位（周期 --get 校验）。
     var mappingInstalled = false
     /// 辅助功能权限（EnvironmentCheck 周期查询）。
     var accessibilityGranted = true
     /// 输入监控权限（denied 才算撤销；unknown 不降级——系统可能从未记录过请求）。
     var inputMonitoringGranted = true
-    /// 暂停遥控位：暂停期间映射被有意卸载，tap/映射两项不按故障判定、不自动重装。
+    /// 暂停遥控位：暂停期间映射被有意卸载，监听/映射两项不按故障判定、不自动重装。
     var suspended = false
-    /// hidutil 映射在位查询失败（遥控器不在场/hidutil 异常）：查询失败≠映射缺失，
-    /// mappingInstalled 保留旧值，此位单独标记 degraded 提示。
-    var mappingQueryFailed = false
 }
 
 // MARK: - 一键体检与修复
@@ -189,18 +186,6 @@ final class HealthMonitor: @unchecked Sendable {
         return .acquired
     }
 
-    /// 只探测不持有：能拿到锁说明没有活实例，立即释放。打开失败保守视为「有实例」，
-    /// 让调用方（--doctor 残留清理）走跳过分支而不是误清在用映射。
-    static func anotherInstanceRunning() -> Bool {
-        let path = lockFilePath()
-        try? FileManager.default.createDirectory(
-            atPath: (path as NSString).deletingLastPathComponent, withIntermediateDirectories: true)
-        guard let fd = tryLock(path: path) else { return true }
-        flock(fd, LOCK_UN)
-        close(fd)
-        return false
-    }
-
     // MARK: 健康状态机
 
     private struct State {
@@ -212,9 +197,6 @@ final class HealthMonitor: @unchecked Sendable {
     /// 状态变化回调（未来菜单栏图标变色；现在 main 接成日志）。接线期设置，之后只读。
     var onChange: ((HealthState) -> Void)?
     var log: ((String) -> Void)?
-    /// 周期检查发现映射缺失时的修复动作（main 接 TapEngine.reinstallMapping）。
-    var reinstallMapping: (() -> Void)?
-
     private var timer: DispatchSourceTimer?
     private let queue = DispatchQueue(label: "com.miremote.health")
 
@@ -232,21 +214,18 @@ final class HealthMonitor: @unchecked Sendable {
             // 用户主动暂停：映射有意卸载，不算故障，仅提示。
             degraded.append("遥控已暂停（按键映射临时停用，恢复开关在菜单栏面板）")
         } else {
-            if s.keysEnabled && !s.tapAlive {
-                broken.append("按键过滤器（CGEventTap）失效（等待自动恢复）")
+            if s.keysEnabled && !s.listenerAlive {
+                broken.append("IOHID 监听不可用（等待自动恢复）")
             }
-            if s.keysEnabled && s.tapAlive && !s.mappingInstalled {
-                degraded.append("hidutil 中转映射不在位（中转键位暂不生效）")
-            }
-            if s.keysEnabled && s.tapAlive && s.mappingQueryFailed {
-                degraded.append("hidutil 映射状态查询失败（遥控器可能未连接，保持上次状态）")
+            if s.keysEnabled && s.listenerAlive && !s.mappingInstalled {
+                degraded.append("hidutil F21 映射未验证（遥控器按键动作暂停）")
             }
         }
         if !s.bleConnected {
             degraded.append("遥控器蓝牙未连接（语音不可用，自动重连中）")
         }
         if !s.inputMonitoringGranted {
-            degraded.append("输入监控权限未授予（返回键不可用）")
+            degraded.append("输入监控权限未授予（遥控器按键不可用）")
         }
         if !broken.isEmpty { return .broken(broken + degraded) }
         if !degraded.isEmpty { return .degraded(degraded) }
@@ -277,15 +256,11 @@ final class HealthMonitor: @unchecked Sendable {
 
     func setKeysEnabled(_ v: Bool)      { update { $0.keysEnabled = v } }
     func setBLEConnected(_ v: Bool)     { update { $0.bleConnected = v } }
-    /// tap 与 mapping 是两个独立健康源：tap 存活不代表映射在位（安装可能失败），
-    /// 映射状态只经 setMappingInstalled（TapEngine.onMappingState / 周期校验）更新。
-    func setTapAlive(_ v: Bool)         { update { $0.tapAlive = v } }
+    func setListenerAlive(_ v: Bool)    { update { $0.listenerAlive = v } }
     func setMappingInstalled(_ v: Bool) { update { $0.mappingInstalled = v } }
     func setSuspended(_ v: Bool)        { update { $0.suspended = v } }
 
-    /// 周期健康检查：权限（60s，被撤时日志+状态回调）+ hidutil 映射在位校验。
-    /// 只读操作（hidutil --get / AXIsProcessTrusted / IOHIDCheckAccess），发现映射缺失
-    /// 时经 reinstallMapping 闭包委托 TapEngine 幂等重装（tap 未运行时它自己不做事）。
+    /// 周期更新权限状态。设备映射由按键服务验证和恢复。
     func startPeriodicChecks(interval: TimeInterval = 60) {
         let t = DispatchSource.makeTimerSource(queue: queue)
         t.schedule(deadline: .now() + 1, repeating: interval)
@@ -302,50 +277,17 @@ final class HealthMonitor: @unchecked Sendable {
     private func periodicCheck() {
         let ax = EnvironmentCheck.accessibility().state == .granted
         let im = EnvironmentCheck.inputMonitoring().state != .denied
-        var mappingMissing = false
-        var queryFailed = false
-        let (keys, tapAlive, suspended) = state.withLock {
-            ($0.sources.keysEnabled, $0.sources.tapAlive, $0.sources.suspended)
-        }
-        // 暂停期间映射被有意卸载，不查在位、不触发重装。
-        // 三态处理：true=在位、false=缺失（触发重装）、nil=查询失败（≠缺失，
-        // mappingInstalled 保留旧值，只标记 degraded，不盲目重装）。
-        if keys, tapAlive, !suspended {
-            switch KeyRemapper.mappingPresent() {
-            case true?:  break
-            case false?: mappingMissing = true
-            case nil:    queryFailed = true
-            }
-        }
-        update { s in
-            s.accessibilityGranted = ax
-            s.inputMonitoringGranted = im
-            if keys, tapAlive, !suspended {
-                s.mappingQueryFailed = queryFailed
-                if !queryFailed { s.mappingInstalled = !mappingMissing }
-            } else {
-                s.mappingQueryFailed = false
-            }
-        }
-        if queryFailed {
-            log?("周期检查：hidutil 映射状态查询失败（遥控器可能未连接），保持上次状态")
-        }
-        if mappingMissing {
-            log?("周期检查：hidutil 中转映射缺失，触发重装")
-            reinstallMapping?()
+        update {
+            $0.accessibilityGranted = ax
+            $0.inputMonitoringGranted = im
         }
     }
 
     // MARK: 一键体检与修复
 
-    /// 逐项检查→能修的修→修不了的给指引。standalone（--doctor，无运行中的 tap/BLE）
-    /// 只做只读检查 + 残留清理，不安装新映射；运行时（M5 体检按钮）传入 sources
-    /// 快照后残留清理会自动跳过（映射在用不是残留）。
-    /// skipResidualCleanup：standalone 但探测到另一个活实例时置 true——那份实例的
-    /// hidutil 中转映射正在使用，清理会打断它（--doctor 与 GUI 并行的场景，N-29）。
+    /// 命令行体检只读。运行中可通过按键服务重新验证设备映射。
     static func runRepair(runtime: HealthSources? = nil,
-                          skipResidualCleanup: Bool = false,
-                          reinstallMapping: (() -> Void)? = nil) -> RepairReport {
+                          reinstallMapping: (() -> Bool)? = nil) -> RepairReport {
         var items: [RepairItem] = []
 
         let ax = EnvironmentCheck.accessibility()
@@ -361,11 +303,11 @@ final class HealthMonitor: @unchecked Sendable {
             items.append(RepairItem(name: "输入监控权限", status: .ok, message: "已授权", guideURL: nil))
         case .denied:
             items.append(RepairItem(name: "输入监控权限", status: .needsUser,
-                                    message: "未授权。前往 系统设置 → 隐私与安全性 → 输入监控，勾选 miremote（返回键读取需要）",
+                                    message: "未授权。前往 系统设置 → 隐私与安全性 → 输入监控，勾选 miremote（遥控器按键需要）",
                                     guideURL: im.guideURL))
         case .unknown:
             items.append(RepairItem(name: "输入监控权限", status: .info,
-                                    message: "系统尚未记录授权状态（首次以 --keys 运行时会请求）", guideURL: nil))
+                                    message: "系统尚未记录授权状态（可在系统设置中授权）", guideURL: nil))
         }
 
         let rc = EnvironmentCheck.remoteConnected()
@@ -382,47 +324,25 @@ final class HealthMonitor: @unchecked Sendable {
                          message: "未安装。仅语音出字功能需要（按键映射不受影响），请到官网下载 BlackHole 2ch 安装",
                          guideURL: bh.guideURL))
 
-        // hidutil 残留/在位：运行中且 tap 存活 → 映射在用，做「在位校验」（缺失触发重装）；
-        // 暂停中 → 映射有意卸载，既不是残留也不缺失，跳过；否则做「残留清理」。
-        if let rt = runtime, rt.suspended {
-            items.append(RepairItem(name: "hidutil 中转映射", status: .info,
-                                    message: "遥控已暂停，映射已有意卸载，跳过检查", guideURL: nil))
-        } else if let rt = runtime, rt.keysEnabled, rt.tapAlive {
-            switch KeyRemapper.mappingPresent() {
-            case true?:
-                items.append(RepairItem(name: "hidutil 中转映射", status: .ok, message: "在位", guideURL: nil))
-            case false?:
-                if let reinstallMapping {
-                    reinstallMapping()
-                    items.append(RepairItem(name: "hidutil 中转映射", status: .repaired,
-                                            message: "缺失，已触发幂等重装", guideURL: nil))
-                } else {
-                    items.append(RepairItem(name: "hidutil 中转映射", status: .failed,
-                                            message: "缺失且无重装通道，请重启程序", guideURL: nil))
-                }
-            case nil:
-                items.append(RepairItem(name: "hidutil 中转映射", status: .failed,
-                                        message: "无法查询设备映射（hidutil 调用失败）", guideURL: nil))
+        if let runtime, runtime.keysEnabled {
+            let status: RepairItem.Status
+            let message: String
+            if runtime.suspended {
+                status = .info
+                message = "遥控已暂停"
+            } else if let reinstallMapping, reinstallMapping() {
+                status = runtime.mappingInstalled ? .ok : .repaired
+                message = "已验证设备映射与按键通道"
+            } else {
+                status = .failed
+                message = "请检查授权、遥控器连接和已有 UserKeyMapping"
             }
-        } else if skipResidualCleanup {
-            items.append(RepairItem(name: "hidutil 映射残留", status: .info,
-                                    message: "检测到另一个 MiRemote 实例正在运行，映射在用，跳过残留清理",
+            items.append(RepairItem(name: "hidutil F21 映射", status: status,
+                                    message: message, guideURL: nil))
+        } else if let current = KeyRemapper.deviceMapping(), !current.entries.isEmpty {
+            items.append(RepairItem(name: "遥控器 UserKeyMapping", status: .info,
+                                    message: "设备存在映射。若上次强制退出后遥控器失灵，请断开并重新连接遥控器",
                                     guideURL: nil))
-        } else {
-            switch KeyRemapper.cleanResidualMapping() {
-            case .none:
-                items.append(RepairItem(name: "hidutil 映射残留", status: .ok, message: "无残留", guideURL: nil))
-            case .cleaned(let n):
-                items.append(RepairItem(name: "hidutil 映射残留", status: .repaired,
-                                        message: "检测到上次异常退出残留 \(n) 条中转映射，已清理", guideURL: nil))
-            case .queryFailed:
-                // 遥控器不在场时 hidutil --get 无匹配设备属正常，不算故障。
-                items.append(RepairItem(name: "hidutil 映射残留", status: .info,
-                                        message: "无法查询（遥控器可能未连接），跳过", guideURL: nil))
-            case .cleanFailed:
-                items.append(RepairItem(name: "hidutil 映射残留", status: .failed,
-                                        message: "检测到残留但清理失败，可手动执行 hidutil property --set 清空后重试", guideURL: nil))
-            }
         }
 
         items.append(RepairItem(name: "开机自启", status: .info,

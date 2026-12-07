@@ -120,12 +120,18 @@ final class ActionRunner: ActionRunning, @unchecked Sendable {
     }
 
     // MARK: - key_stroke
-    private func keyStroke(key: String, mods: [String]) {
+    func runBaseArrow(_ name: String, repeating: Bool) {
+        keyStroke(key: name, mods: [], flags: CGEventSource.flagsState(.combinedSessionState),
+                  repeating: repeating)
+    }
+
+    private func keyStroke(key: String, mods: [String], flags initialFlags: CGEventFlags = [],
+                           repeating: Bool = false) {
         guard let code = Self.keyCodes[key.lowercased()] else {
             log("unknown key name: \(key)"); return
         }
         // 累积修饰键的设备位与通用 mask。
-        var flags = CGEventFlags(rawValue: 0)
+        var flags = initialFlags
         for name in mods {
             guard let m = Self.modifiers[name.lowercased()] else {
                 log("unknown modifier: \(name)"); continue
@@ -139,6 +145,7 @@ final class ActionRunner: ActionRunning, @unchecked Sendable {
         }
         down.flags = flags
         up.flags = flags
+        if repeating { down.setIntegerValueField(.keyboardEventAutorepeat, value: 1) }
         down.post(tap: .cghidEventTap)
         up.post(tap: .cghidEventTap)
     }

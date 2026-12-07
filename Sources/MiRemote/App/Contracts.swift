@@ -67,8 +67,6 @@ struct ButtonEvent {
 protocol HIDEngineDelegate: AnyObject {
     func hidLog(_ message: String)
     func hidButton(_ event: ButtonEvent)
-    /// true=独占(seize)成功；false=降级为监听模式
-    func hidSeizeState(_ exclusive: Bool)
 }
 
 /// 动作（配置 JSON 的 Codable 模型）。type 字段区分。
@@ -231,6 +229,13 @@ struct MappingConfig: Codable {
 /// 动作执行器（ActionRunner 实现；MappingEngine 调用）
 protocol ActionRunning: AnyObject {
     func run(_ action: Action)
+    func runBaseArrow(_ name: String, repeating: Bool)
+}
+
+extension ActionRunning {
+    func runBaseArrow(_ name: String, repeating: Bool) {
+        run(.keyStroke(key: name, mods: []))
+    }
 }
 
 /// 映射引擎对外事件

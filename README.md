@@ -45,7 +45,7 @@ Agent 的改动。小米这颗遥控器便宜、手感好、带麦克风，蓝�
   给 AI Coding Agent 的确认流量身定制。
 - **窗口选择器** — 菜单键弹出浮层，左右选窗、上下扩范围（当前 App → 所有 App），
   OK 确认、返回关闭。
-- **健康自愈** — `--doctor` 一键体检并修复权限/BlackHole/残留映射等常见问题。
+- **健康检查** — `--doctor` 检查权限、遥控器连接、设备映射和 BlackHole。
 - **预设库** — 内置 Ghostty / 微信 / 浏览器 / 视频播放器等 profile，overlay 继承模型，
   一键导入、JSON 导出分享。
 - **零依赖** — 全部原生框架（CoreBluetooth / IOKit / CoreGraphics / AVFoundation /
@@ -61,8 +61,8 @@ Agent 的改动。小米这颗遥控器便宜、手感好、带麦克风，蓝�
                 │
 ┌───────────────▼─── MiRemote ──────────────────────────┐
 │ HIDEngine        CoreBluetooth/ATVV                    │
-│ (hidutil 中转     (握手→ADPCM解码→PCM)                  │
-│  + CGEventTap)         │                               │
+│ (被动 IOHID)     (握手→ADPCM解码→PCM)                  │
+│      │                 │                               │
 │      │                 │                               │
 │ MappingEngine     AudioBridge                          │
 │ (层/长按/双击/     (PCM→BlackHole 虚拟声卡)             │
@@ -74,9 +74,9 @@ Agent 的改动。小米这颗遥控器便宜、手感好、带麦克风，蓝�
 └────────────────────────────────────────────────────────┘
 ```
 
-按键与语音是 BLE 链路上两条互不干扰的通道：按键走标准 HID，用 `hidutil` 设备级重映射到
-无副作用的中转键、再由 `CGEventTap` 捕获解析；语音走 ATVV 私有 GATT，CoreBluetooth 直连，
-系统不占用。详见 [DESIGN.md](DESIGN.md)。
+按键走被动 IOHID 监听，读取遥控器的原始 usage。设备限定的 hidutil 映射把标准按键映射到 F21，
+用于抑制系统默认动作。基础方向键按下即移动，长按时由 App 有界连发。语音仍走独立的 ATVV 私有 GATT，
+由 CoreBluetooth 直连。
 
 ## 快速开始
 
@@ -141,12 +141,8 @@ macOS 都会要求重新授权一次**（系统设置 → 隐私与安全性 →
 输入法当麦克风。安装 [BlackHole 2ch](https://existential.audio/blackhole/)（免费）后在
 豆包输入法里把麦克风选成 BlackHole 2ch 即可。它不设为系统默认设备，不影响正常通话。
 
-**退出后遥控器/键盘按键异常？** MiRemote 退出时会自动清空 `hidutil` 中转映射；若异常退出
-没清干净，终端执行 `hidutil property --set '{"UserKeyMapping":[]}'` 即可恢复。
-
-**Secure Input 期间方向键会漏字符？** 已知限制：密码输入（Secure Event Input）期间系统旁路
-`CGEventTap` 但 `hidutil` 映射仍生效，遥控器方向键可能以中转键泄漏进前台（真键盘不受影响）。
-v1 接受此限制。
+**强制退出后遥控器按键异常？** 正常退出会恢复设备映射并保留已有的第三方条目。
+如果强制结束进程后 F21 映射残留，断开并重新连接蓝牙遥控器即可重建设备服务。
 
 ## 自定义
 

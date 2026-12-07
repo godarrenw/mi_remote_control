@@ -12,7 +12,7 @@ if startupArgs == ["--self-test"] { exit(SelfTest.run()) }
 
 // 单实例锁在参数解析【之后】获取：--help / --doctor / --list-audio-devices /
 // --login-item status 等只读子命令在解析中就 exit，不与运行中的实例争用
-// hidutil / CGEventTap，GUI 在跑时也必须能随时执行（N-29）。
+// 设备映射，GUI 在跑时也必须能随时执行（N-29）。
 
 var opts = AppServices.Options()
 var cliServiceMode = false
@@ -28,14 +28,10 @@ while let argument = args.first {
     case "--self-test":
         exit(SelfTest.run())
     case "--doctor":
-        // 体检是 standalone 只读 + 残留清理；但有活实例时 hidutil 中转映射正在使用，
-        // 不是残留——探测到活实例就跳过清理，绝不把在用的映射当残留清掉。
-        // 用户改过 settings 里的遥控器 VID/PID 时，体检的连接检测/映射匹配也要跟着走。
         if let s = ConfigStore.loadIfExists(at: opts.configPath)?.settings {
             RemoteIdentity.configure(vendorID: s.remoteVendorID, productID: s.remoteProductID)
         }
-        let report = HealthMonitor.runRepair(
-            skipResidualCleanup: HealthMonitor.anotherInstanceRunning())
+        let report = HealthMonitor.runRepair()
         print("MiRemote 一键体检")
         report.lines().forEach { print($0) }
         print(report.needsUser
@@ -186,7 +182,7 @@ func notifyRunningInstance(_ line: String) {
     _ = payload.withUnsafeBytes { write(fd, $0.baseAddress, $0.count) }
 }
 
-// 两份长驻进程会同时争用 hidutil / CGEventTap，CLI 服务模式与 GUI 都要独占；
+// 两份长驻进程会同时争用 设备映射，CLI 服务模式与 GUI 都要独占；
 // --ui-preview（引擎不启动、不装映射不抢键盘，纯界面开发验证）豁免。
 if !uiPreview {
     switch HealthMonitor.acquireSingleInstanceLock(mode: cliServiceMode ? "cli" : "gui") {
@@ -216,14 +212,9 @@ if !uiPreview {
 
 if cliServiceMode && !uiPreview {
     let services = AppServices(options: opts)
-    signal(SIGINT, SIG_IGN)
-    let sigint = DispatchSource.makeSignalSource(signal: SIGINT, queue: .main)
-    sigint.setEventHandler {
-        log("退出中…")
-        services.stop()
-        exit(0)
+    if opts.keys, EnvironmentCheck.inputMonitoring().state == .unknown {
+        _ = EnvironmentCheck.requestInputMonitoring()
     }
-    sigint.resume()
     services.start()
     RunLoop.main.run()
 } else {
