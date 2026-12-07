@@ -521,6 +521,7 @@ final class KeyMapperApp: MappingEngineDelegate {
     let inputGate = KeyInputGate(permissionsGranted: KeyInputService.permissionsGranted)
     /// 原始按键事件，用于 GUI 按键高亮与识别。
     var onButtonEvent: ((ButtonEvent) -> Void)?
+    var onInputClosed: (() -> Void)?
     var onActiveApplication: ((String?) -> Void)?
 
     /// 最近一个「非本进程」的前台应用（防止本 App 自己的设置窗口污染 per-app profile）。
@@ -842,14 +843,19 @@ final class AppServices {
     /// 只读：遥控是否处于暂停态（按键服务未启动时视为未暂停）。
     var isRemoteSuspended: Bool { keyMapper?.engine.isSuspended ?? false }
 
-    @discardableResult
-    func reinstallMapping() -> Bool {
-        keyInput?.refresh(force: true) ?? false
+    func reinstallMapping(completion: @escaping (Bool) -> Void) {
+        guard let keyInput else { completion(false); return }
+        keyInput.repairMapping(completion: completion)
     }
 
-    func runRepair() -> RepairReport {
-        HealthMonitor.runRepair(runtime: health.sourcesSnapshot) { [weak self] in
-            self?.reinstallMapping() ?? false
+    func runRepair(completion: @escaping (RepairReport) -> Void) {
+        let before = health.sourcesSnapshot
+        guard before.keysEnabled, !before.suspended else {
+            completion(HealthMonitor.runRepair(runtime: before))
+            return
+        }
+        reinstallMapping { verified in
+            completion(HealthMonitor.runRepair(runtime: before) { verified })
         }
     }
 }

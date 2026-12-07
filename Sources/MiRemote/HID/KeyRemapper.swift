@@ -3,7 +3,7 @@ import IOKit.hidsystem
 import os
 
 /// Owns only the F21 entries written to the currently matched HID service.
-/// All operations are serialized by the input service on the main thread.
+/// The input service serializes all operations on its mapping queue.
 final class KeyRemapper {
     struct Entry: Hashable {
         let src: UInt64
@@ -58,10 +58,7 @@ final class KeyRemapper {
     }
 
     func install() -> Bool {
-        if owner != nil {
-            if verify() { return true }
-            guard restore() else { return false }
-        }
+        if owner != nil { return verify() }
         guard let matches = read(), matches.count == 1, let current = matches.first else { return false }
         guard !current.entries.contains(where: { Self.sources.contains($0.src) || $0.src == Self.f21 }) else {
             report("遥控器已有冲突的 UserKeyMapping，已跳过安装")
@@ -74,7 +71,7 @@ final class KeyRemapper {
         owner = current.serviceID
         if result == .written, verify() { return true }
         report("F21 映射写入或读回失败，按键入口保持关闭")
-        _ = restore()
+        // Leave ownership available for the next scheduled restoration pass.
         return false
     }
 

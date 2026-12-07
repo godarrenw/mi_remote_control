@@ -8,11 +8,13 @@ struct KeyInputTests {
         var writes: [KeyRemapper.Snapshot] = []
         var otherDevices: [KeyRemapper.Snapshot] = []
         var readable = true
+        var reads = 0
         var writeMapping: (([KeyRemapper.Entry]) -> KeyRemapper.WriteResult)?
 
         func remapper() -> KeyRemapper {
             KeyRemapper(read: {
-                self.readable
+                self.reads += 1
+                return self.readable
                     ? [KeyRemapper.Snapshot(serviceID: self.id, entries: self.entries)] + self.otherDevices
                     : nil
             }, write: { expected, entries in
@@ -106,7 +108,7 @@ struct KeyInputTests {
         #expect(device.writes.count == 3)
     }
 
-    @Test func installFailureRollsBackPartialWriteAndCleanupCanRetry() {
+    @Test func installFailureRetainsOwnershipForLaterCleanup() {
         let device = Device()
         let remapper = device.remapper()
         let foreign = self.foreign
@@ -116,9 +118,31 @@ struct KeyInputTests {
             return .failed
         }
         #expect(!remapper.install())
-        #expect(!remapper.verify())
         #expect(device.entries.count == 2)
-        #expect(device.writes.last?.entries == [foreign])
+        #expect(device.writes.count == 1)
+        device.writeMapping = nil
+        #expect(remapper.restore())
+        #expect(device.entries == [foreign])
+    }
+
+    @Test func unreadableInstallReadbackDefersCleanupToNextPass() {
+        let device = Device()
+        device.entries = [foreign]
+        let remapper = device.remapper()
+        device.writeMapping = { [weak device] entries in
+            device?.entries = entries
+            device?.readable = false
+            return .written
+        }
+
+        #expect(!remapper.install())
+        #expect(device.reads == 2)
+        #expect(device.writes.count == 1)
+        #expect(!remapper.restore())
+        #expect(device.reads == 3)
+        #expect(device.writes.count == 1)
+
+        device.readable = true
         device.writeMapping = nil
         #expect(remapper.restore())
         #expect(device.entries == [foreign])

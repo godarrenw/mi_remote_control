@@ -93,7 +93,8 @@ final class MappingEngine: @unchecked Sendable {
 
     /// 浮层键捕获（M5 v2「UI 模态路由」）：非 nil 时按键事件不走动作分发，
     /// 经 mainDispatch 投递到主线程交给浮层处理；浮层关闭（置 nil）即恢复。
-    private var overlayHandler: ((ButtonEvent) -> Void)?
+    typealias OverlayHandler = (ButtonEvent, @escaping @Sendable () -> Bool) -> Void
+    private var overlayHandler: OverlayHandler?
 
     // MARK: - 全局逃生键（P2：模式迷路兜底）
 
@@ -278,18 +279,6 @@ final class MappingEngine: @unchecked Sendable {
         work()
     }
 
-    private func dispatchInputToMain(_ work: @escaping () -> Void) {
-        guard let inputGate else {
-            mainDispatch(work)
-            return
-        }
-        let token = inputToken
-        mainDispatch {
-            guard let token, inputGate.allows(token) else { return }
-            work()
-        }
-    }
-
     private func scheduleInput(_ delay: Int, _ work: @escaping () -> Void) {
         let token = inputToken
         scheduleAfter(delay) { [weak self] in self?.withInput(token, work) }
@@ -308,11 +297,11 @@ final class MappingEngine: @unchecked Sendable {
 
     /// M5 v2 浮层键捕获：handler 非 nil 时所有遥控键改喂浮层（主线程回调），
     /// 置 nil 恢复正常动作分发。切换时复位输入运行态（清在途定时器/相位，防卡键）。
-    func setOverlayCapture(_ handler: ((ButtonEvent) -> Void)?) {
+    func setOverlayCapture(_ handler: OverlayHandler?) {
         dispatch { [weak self] in
             guard let self else { return }
             self.overlayHandler = handler
-            self._resetInputState(handler != nil ? "浮层打开" : "浮层关闭")
+            self._resetInputState(handler != nil ? "浮层打开" : "浮层关闭", preserveEscapePress: true)
         }
     }
 
@@ -344,7 +333,7 @@ final class MappingEngine: @unchecked Sendable {
         }
     }
 
-    private func _resetInputState(_ reason: String) {
+    private func _resetInputState(_ reason: String, preserveEscapePress: Bool = false) {
         // 保留 states 条目、只 bump seq：直接清空会让新按压的 seq 从 0 重计，
         // 可能与在途旧定时器的令牌撞值而误触发。
         for (key, st) in states {
@@ -352,7 +341,7 @@ final class MappingEngine: @unchecked Sendable {
         }
         baseArrowPresses.removeAll()
         repeatingArrows.removeAll()
-        escapeSeq &+= 1
+        if !preserveEscapePress { escapeSeq &+= 1 }
         okPhysicallyDown = false
         momentaryLayer = nil
         momentaryOwner = nil
@@ -390,7 +379,14 @@ final class MappingEngine: @unchecked Sendable {
         }
         // 浮层捕获态：事件不进状态机，直接转交浮层（主线程）。
         if let overlayHandler {
-            dispatchInputToMain { overlayHandler(event) }
+            let isCurrent: @Sendable () -> Bool = { [gate = inputGate, token = inputToken] in
+                guard let gate else { return true }
+                guard let token else { return false }
+                return gate.allows(token)
+            }
+            mainDispatch {
+                if isCurrent() { overlayHandler(event, isCurrent) }
+            }
             return
         }
         // 鼠标模式：方向/OK/菜单/返回由 MouseMode 消费（方向=移动、OK=左键、菜单=右键、
@@ -514,7 +510,8 @@ final class MappingEngine: @unchecked Sendable {
         if notified == 0 { delegate?.layerChanged(0) }
 
         log("ESCAPE 长按菜单 \(Self.escapeHoldMs)ms → 回全局层/关浮层")
-        if let hook = onEscapeHatch { dispatchInputToMain { hook() } }
+        // Once escape has fired, finish closing the UI even if the input session ends.
+        if let hook = onEscapeHatch { mainDispatch(hook) }
     }
 
     private func onHoldTimer(_ key: RemoteKey, _ token: Int) {
@@ -819,7 +816,12 @@ extension MappingEngine {
     /// 记录 runner 收到的动作，供断言。
     private final class RecordingRunner: ActionRunning {
         var actions: [Action] = []
+        var arrowRepeats: [Bool] = []
         func run(_ action: Action) { actions.append(action) }
+        func runBaseArrow(_ name: String, repeating: Bool) {
+            arrowRepeats.append(repeating)
+            run(.keyStroke(key: name, mods: []))
+        }
     }
 
     /// 记录层变化，供断言。
@@ -963,7 +965,7 @@ extension MappingEngine {
             ("前台应用切换", { $0.setActiveProfile("test.other-app") }),
             ("配置热加载", { $0.setConfig(config) }),
             ("暂停遥控", { $0.setSuspended(true) }),
-            ("浮层捕获", { $0.setOverlayCapture { _ in } }),
+            ("浮层捕获", { $0.setOverlayCapture { _, _ in } }),
             ("切换功能模式", { engine in
                 button(engine, .tv, down: true)
                 button(engine, .tv, down: false)
@@ -1281,6 +1283,7 @@ extension MappingEngine {
         expect(runner.actions == [arrow, arrow], "first repeat follows the delay")
         clock.advance(repeatIntervalMs)
         expect(runner.actions.count == 3, "repeat cadence")
+        expect(runner.arrowRepeats == [false, true, true], "initial arrow and software repeats use distinct flags")
         event(.up, false)
         clock.advance(1_000)
         expect(runner.actions.count == 3, "key up cancels repeat")
@@ -1346,12 +1349,30 @@ extension MappingEngine {
         expect(overlayEvents.isEmpty && runner.actions == [arrow], "queued input cannot cross generations")
 
         var captured = 0
-        engine.setOverlayCapture { _ in captured += 1 }
+        var overlayPressIsCurrent: (@Sendable () -> Bool)?
+        engine.setOverlayCapture { _, isCurrent in
+            captured += 1
+            overlayPressIsCurrent = isCurrent
+        }
         event(.up, true)
         expect(overlayEvents.count == 1, "overlay receives the physical direction event")
+        overlayEvents.forEach { $0() }
+        overlayEvents.removeAll()
+        expect(captured == 1 && overlayPressIsCurrent?() == true, "overlay timer can validate its starting press")
+        event(.up, false)
+        gate.close()
+        expect(gate.open(), "overlay can continue with a new verified generation")
+        overlayEvents.forEach { $0() }
+        overlayEvents.removeAll()
+        expect(captured == 1 && overlayPressIsCurrent?() == false, "old overlay callbacks and timers stay invalid")
+
+        var escapes = 0
+        engine.onEscapeHatch = { escapes += 1 }
+        event(.menu, true)
+        clock.advance(Self.escapeHoldMs)
         gate.close()
         overlayEvents.forEach { $0() }
-        expect(captured == 0, "queued overlay input is discarded after shutdown")
+        expect(escapes == 1, "escape that already cleared capture still closes the UI")
         return passed
     }
 
@@ -1379,7 +1400,7 @@ extension MappingEngine {
 
         // 2) 打开浮层后事件全部转交 handler。
         var captured: [String] = []
-        engine.setOverlayCapture { ev in captured.append("\(ev.key.rawValue)\(ev.isDown ? "↓" : "↑")") }
+        engine.setOverlayCapture { ev, _ in captured.append("\(ev.key.rawValue)\(ev.isDown ? "↓" : "↑")") }
         down(.left); up(.left); down(.ok); up(.ok); down(.menu); up(.menu)
         clock.advance(500)
         expect(runner.actions.isEmpty, "2 捕获期间无动作分发")
@@ -1510,9 +1531,11 @@ extension MappingEngine {
             let (e, _, d, c) = makeEngine()
             var hatchFired = 0
             e.onEscapeHatch = { hatchFired += 1 }
-            e.setOverlayCapture { _ in }
-            expect((e.overlayHandler != nil), "2 捕获态就绪")
-            down(e, .menu); c.advance(1500)
+            down(e, .menu)
+            c.advance(350)
+            e.setOverlayCapture { _, _ in }
+            expect(e.overlayHandler != nil, "2 菜单按住期间进入捕获态")
+            c.advance(1150)
             expect(e.overlayHandler == nil, "2 逃生清除捕获态")
             expect(hatchFired == 1, "2 UI 关浮层钩子被调一次")
             expect(d.layers == [0], "2 层本为0仍补发 layerChanged(0)")

@@ -755,10 +755,10 @@ hidutil property --matching '{"VendorID":0x2717,"ProductID":0x32B8}' --get "User
   - 预期行为：终端 B 立即退出，退出码 1；终端 A 不受任何影响。
   - 预期日志：终端 B 打印 `已有实例在运行（锁文件 ~/Library/Application Support/MiRemote/miremote.lock）`。
 
-- [ ] **FI-02** 〔实机〕 kill -9 异常退出残留自修复
-  - 注入：`.build/miremote --keys` 运行中执行 `kill -9 <pid>`；用 `hidutil property --matching '{"VendorID":0x2717,"ProductID":0x32B8}' --get UserKeyMapping` 确认中转条目残留在设备上；再重启程序。
-  - 预期行为：重启后残留被清（随后 `--keys` 正常安装新映射）；期间真键盘不受影响。
-  - 预期日志：`检测到上次异常退出残留（9 条 hidutil 中转映射），已清理`（安装映射前打印）。
+- [ ] **FI-02** 〔实机〕 kill -9 后恢复遥控器
+  - 注入：`.build/miremote --keys` 运行中执行 `kill -9 <pid>`，用 `hidutil property --matching '{"VendorID":0x2717,"ProductID":0x32B8}' --get UserKeyMapping` 确认 F21 映射残留。
+  - 重启 MiRemote，运行 `--doctor`，再次读取映射。预期 F21 条目仍在，体检报告设备存在映射。
+  - 退出 MiRemote，断开并重新连接蓝牙遥控器，再读取映射。预期残留已清除。重新启动 MiRemote，确认遥控按键恢复且真键盘工作正常。
 
 - [ ] **FI-03** 〔实机〕 蓝牙关开（映射重装 + BLE 重连）
   - 注入：运行中在控制中心关闭蓝牙，等 5 秒再打开。
@@ -790,12 +790,12 @@ hidutil property --matching '{"VendorID":0x2717,"ProductID":0x32B8}' --get "User
     | 故障态 | 预期输出行 | 退出码 |
     |---|---|---|
     | 全部正常 | 六项全 `[通过]`/`[提示]`，末行 `全部检查通过` | 0 |
-    | kill -9 残留在设备 | `[已修复] hidutil 映射残留：检测到上次异常退出残留 N 条中转映射，已清理` | 0 |
+    | kill -9 残留在设备 | `[提示] 遥控器 UserKeyMapping：设备存在映射。若退出后按键异常，请断开并重新连接遥控器`。按 FI-02 验证只读和重连后的恢复 | 0（其他检查通过时） |
     | 辅助功能被撤 | `[需处理] 辅助功能权限：未授权。前往 系统设置…（x-apple.systempreferences:…Privacy_Accessibility）` | 1 |
     | 输入监控被撤 | `[需处理] 输入监控权限：未授权…（…Privacy_ListenEvent）` | 1 |
-    | 遥控器断开/没电 | `[需处理] 遥控器连接：未检测到遥控器…（…BluetoothSettings）`；此时残留项显示 `[提示] 无法查询（遥控器可能未连接），跳过` | 1 |
+    | 遥控器断开/没电 | `[需处理] 遥控器连接：未检测到遥控器…（…BluetoothSettings）`；映射状态项显示 `[需处理] 遥控器 UserKeyMapping：未能读取单个遥控器的映射…` | 1 |
     | BlackHole 未装 | `[需处理] BlackHole 声卡驱动：未安装…（https://existential.audio/blackhole/）` | 1 |
-    | 主程序已在运行 | `已有实例在运行（锁文件 …）`（doctor 不与运行实例并发动 hidutil） | 1 |
+    | 主程序已在运行 | 体检仍可执行。运行中的映射和按键行为不变 | 0（其他检查通过时） |
 
 - [ ] **FI-09** 〔集成〕 --login-item 三态（CLI 未打包形态）
   - 注入：依次运行 `--login-item status` / `--login-item on` / `--login-item off` / `--login-item bogus`。

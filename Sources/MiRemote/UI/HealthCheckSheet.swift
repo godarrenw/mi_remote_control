@@ -20,6 +20,7 @@ struct HealthCheckSheet: View {
 
     @State private var items: [Item] = []
     @State private var checked = false
+    @State private var repairing = false
 
     private var problems: Int { items.filter { $0.state == .bad || $0.state == .warn }.count }
     private var permissionsNeedRestart: Bool {
@@ -82,10 +83,14 @@ struct HealthCheckSheet: View {
                         .help("授权后重启 App，让新权限进入按键通道")
                 }
                 Button("尝试自动修复") {
-                    let msg = model.runHealthRepair()
-                    log("体检修复: \(msg)")
-                    runChecks()
+                    repairing = true
+                    model.runHealthRepair { msg in
+                        repairing = false
+                        log("体检修复: \(msg)")
+                        runChecks()
+                    }
                 }
+                .disabled(repairing)
             }
         }
         .padding(20)
@@ -150,7 +155,9 @@ struct HealthCheckSheet: View {
                 let state = services.health.sourcesSnapshot
                 if state.suspended { return (.warn, "遥控已暂停", nil, nil) }
                 return !state.listenerAlive || !state.mappingInstalled
-                    ? (.bad, "按键通道未就绪", "重建通道", { services.reinstallMapping() })
+                    ? (.bad, "按键通道未就绪", "重建通道", {
+                        services.reinstallMapping { _ in runChecks() }
+                    })
                     : (.ok, "", nil, nil)
             }),
             ("config", { [weak model] in

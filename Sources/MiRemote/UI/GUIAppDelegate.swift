@@ -276,6 +276,9 @@ final class GUIAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, N
                 previousActiveApp?(bundleID)
                 DispatchQueue.main.async { self?.overlayCenter?.noteProfileSwitch(bundleID) }
             }
+            km.onInputClosed = { [weak self] in
+                MainActor.assumeIsolated { self?.overlayCenter?.cancelRemotePresses() }
+            }
             km.onButtonEvent = { [weak self] ev in
                 DispatchQueue.main.async { self?.model.noteButton(ev) }
             }
