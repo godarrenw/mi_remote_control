@@ -178,8 +178,10 @@ Ghostty 等常用 App），但这些都不是硬性要求：**缺哪样，对应
 
 语音触发三件套不在 `settings`，在 `voiceProfiles`（可按 App 覆盖）：
 `keyName`（触发键，如 `right_option`/`fn`/`f13`）、`mode`（`hold` 按住说话 /
-`tap` 单击开关 / `double` 双击开）、`imeBundlePrefix`（要切换到的输入法 bundle 前缀，
-`null` = 独立语音 App 不切输入法）。优先级：**CLI 标志 > config.json > 内置默认**。
+`tap` 单击开关 / `double` 双击开始、单击结束）、`imeBundlePrefix`（要切换到的输入法 bundle 前缀，
+`null` = 独立语音 App 不切输入法）。`tap` 只在按下时发一次单击，松开不再补发，
+这样「单击开始 / 再击结束」才是第二次按下才关；`double` 则在按下时发双击开始、松开时发单击结束。
+须与语音工具的触发方式一致。优先级：**CLI 标志 > config.json > 内置默认**。
 
 单击开关模式在第一次按下时开始录音，回到发起录音的 App 后再按结束。会话期间切到
 其他 App，语音键会等待你切回。遥控器麦克风模式下，若 MiRemote 切换了系统默认输入，

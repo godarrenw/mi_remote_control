@@ -1358,6 +1358,42 @@ enum SelfTest {
                    "经历足够静音回调后判定尾音排空")
         }
 
+        // 语音触发状态机：tap 只在按下发键、松开不补发；double 保持双击开始 / 单击结束。
+        do {
+            var sm = VoiceTriggerStateMachine()
+            let holdCfg = VoiceTriggerConfig()
+            expect(sm.begin(config: holdCfg).emission == .keyDown, "hold 开始按下触发键")
+            expect(sm.begin(config: holdCfg).emission == .none, "hold 抖动合并：已按下不再发 keyDown")
+            expect(sm.end(keepTapOpen: false) == .scheduleHoldRelease, "hold 结束安排松键")
+            expect(sm.completeHoldRelease() == .init(config: holdCfg, emission: .keyUp),
+                   "hold 用原配置松开触发键")
+            expect(sm.end(keepTapOpen: false) == .none, "hold 未按下时 end 为空")
+            expect(sm.begin(config: holdCfg).emission == .keyDown, "hold 可以重新按下")
+            expect(sm.shutdown() == .init(config: holdCfg, emission: .keyUp), "hold shutdown 对称释放触发键")
+
+            let doubleCfg = VoiceTriggerConfig(keyName: "right_option", mode: .double, imeBundlePrefix: "com.bytedance.inputmethod")
+            expect(sm.begin(config: doubleCfg).emission == .doubleTap, "double 完整周期开始发双击")
+            expect(sm.end(keepTapOpen: false) == .emitAndRestore(.init(config: doubleCfg, emission: .tap)),
+                   "double 完整周期结束发单击并恢复输入法")
+            expect(sm.end(keepTapOpen: false) == .none, "double 未处于活跃会话时 end 不发键")
+            expect(sm.begin(config: doubleCfg).emission == .doubleTap, "double 结束后立即按下仍发双击")
+            expect(sm.shutdown() == .init(config: doubleCfg, emission: .tap), "double shutdown 补发结束单击")
+            expect(sm.shutdown() == nil, "double shutdown 无活跃会话时不补发")
+
+            let tapCfg = VoiceTriggerConfig(keyName: "fn", mode: .tap, imeBundlePrefix: "com.bytedance.inputmethod")
+            let tapContext = VoiceTriggerContext(processID: 101, config: tapCfg)
+            var tapSession = TapVoiceSession()
+            expect(tapSession.press(tapContext, nowNs: 0) == .startTap(tapCfg), "tap 首按开始录音")
+            expect(sm.begin(config: tapCfg).emission == .tap, "tap 首按发单击")
+            expect(sm.end(keepTapOpen: tapSession.isOpen) == .none, "tap 首按松开不提前恢复输入法")
+            expect(tapSession.press(tapContext, nowNs: 249_999_999) == .ignored, "tap 250ms 内第二次按下合并")
+            expect(tapSession.press(tapContext, nowNs: 250_000_000) == .stopTap(tapCfg), "tap 250ms 后允许次按结束")
+            expect(sm.begin(config: tapCfg).emission == .tap, "tap 次按发单击")
+            expect(sm.end(keepTapOpen: tapSession.isOpen) == .restoreOnly, "tap 次按结束后才恢复输入法")
+            expect(sm.begin(config: tapCfg).emission == .tap, "tap 可以重新按下")
+            expect(sm.shutdown() == nil, "tap shutdown 不补发单击")
+        }
+
         print(failures == 0 ? "SELF-TEST PASS" : "SELF-TEST FAIL (\(failures))")
         return failures == 0 ? 0 : 1
     }
