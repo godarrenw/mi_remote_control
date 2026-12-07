@@ -1,6 +1,7 @@
 import Foundation
 import CoreAudio
 import AudioToolbox
+import os
 
 // 音频输出桥：把 ATVV 解码出的 16kHz Int16 单声道 PCM 实时播放到指定输出设备
 // （典型用法：播到 "BlackHole 2ch"，由豆包输入法把它当麦克风识别成文字）。
@@ -55,20 +56,32 @@ private enum CoreAudioDevices {
         return channels > 0
     }
 
-    /// 设备名（kAudioObjectPropertyName）。
-    static func name(of deviceID: AudioObjectID) -> String? {
+    private static func cfStringProperty(of deviceID: AudioObjectID,
+                                         selector: AudioObjectPropertySelector) -> (value: CFString?, status: OSStatus) {
         var address = AudioObjectPropertyAddress(
-            mSelector: kAudioObjectPropertyName,
+            mSelector: selector,
             mScope: kAudioObjectPropertyScopeGlobal,
             mElement: kAudioObjectPropertyElementMain
         )
-        var name: CFString? = nil
-        var dataSize = UInt32(MemoryLayout<CFString?>.size)
-        let status = withUnsafeMutablePointer(to: &name) { ptr -> OSStatus in
+        var ref: Unmanaged<CFString>?
+        var dataSize = UInt32(MemoryLayout<Unmanaged<CFString>?>.size)
+        let status = withUnsafeMutablePointer(to: &ref) { ptr -> OSStatus in
             AudioObjectGetPropertyData(deviceID, &address, 0, nil, &dataSize, ptr)
         }
-        guard status == noErr, let cf = name else { return nil }
-        return cf as String
+        guard status == noErr, let cf = ref?.takeRetainedValue() else {
+            return (nil, status == noErr ? -4 : status)
+        }
+        return (cf, noErr)
+    }
+
+    /// 设备名（kAudioObjectPropertyName）。
+    static func name(of deviceID: AudioObjectID) -> String? {
+        cfStringProperty(of: deviceID, selector: kAudioObjectPropertyName).value as String?
+    }
+
+    /// 设备 UID（kAudioDevicePropertyDeviceUID）。
+    static func deviceUID(of deviceID: AudioObjectID) -> (value: CFString?, status: OSStatus) {
+        cfStringProperty(of: deviceID, selector: kAudioDevicePropertyDeviceUID)
     }
 
     /// 所有带输出流的设备名。
@@ -93,12 +106,14 @@ private enum CoreAudioDevices {
 
 // C1：被音频 render 回调（@Sendable 闭包）捕获，内部所有可变状态由 NSLock 保护，
 // 故标注 @unchecked Sendable —— 由锁而非编译器保证并发安全。
-private final class RingBuffer: @unchecked Sendable {
+final class AudioPlaybackRingBuffer: @unchecked Sendable {
     private var storage: [Float]
     private let capacity: Int
     private var readIndex = 0
     private var writeIndex = 0
     private var fillCount = 0
+    private var hadAudio = false
+    private var silentReadsSinceAudio = 0
     private let lock = NSLock()
 
     init(capacity: Int) {
@@ -108,8 +123,11 @@ private final class RingBuffer: @unchecked Sendable {
 
     /// 写入样本，缓冲满则丢弃最旧的（保证实时性，宁可丢老数据不阻塞）。
     func write(_ samples: [Float]) {
+        guard !samples.isEmpty else { return }
         lock.lock()
         defer { lock.unlock() }
+        hadAudio = true
+        silentReadsSinceAudio = 0
         for s in samples {
             storage[writeIndex] = s
             writeIndex = (writeIndex + 1) % capacity
@@ -125,6 +143,7 @@ private final class RingBuffer: @unchecked Sendable {
     /// 读取 count 个样本到 dst；不足部分补零（欠载不崩溃）。返回实际读到的有效样本数。
     @discardableResult
     func read(into dst: UnsafeMutablePointer<Float>, count: Int) -> Int {
+        guard count > 0 else { return 0 }
         lock.lock()
         defer { lock.unlock() }
         let available = min(count, fillCount)
@@ -136,6 +155,11 @@ private final class RingBuffer: @unchecked Sendable {
         if available < count {
             for i in available..<count { dst[i] = 0 }
         }
+        if available > 0 {
+            silentReadsSinceAudio = 0
+        } else if hadAudio {
+            silentReadsSinceAudio += 1
+        }
         return available
     }
 
@@ -145,12 +169,23 @@ private final class RingBuffer: @unchecked Sendable {
         return fillCount
     }
 
+    /// 是否已排空：无真实语音可直接停机；有语音则需等到 ring 见底且经过足够多静音缓冲回调，
+    /// 确保已提交到 AudioQueue 预排队列中的尾音完整播放出去。
+    func isDrained(requiredSilentReads: Int) -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        guard hadAudio else { return true }
+        return fillCount == 0 && silentReadsSinceAudio >= requiredSilentReads
+    }
+
     func clear() {
         lock.lock()
         defer { lock.unlock() }
         readIndex = 0
         writeIndex = 0
         fillCount = 0
+        hadAudio = false
+        silentReadsSinceAudio = 0
     }
 }
 
@@ -162,9 +197,14 @@ private final class RingBuffer: @unchecked Sendable {
 /// 串起来（render 回调只碰 ring），因此标注 @unchecked Sendable —— 由 stateQueue 保证隔离。
 final class AudioBridge: PCMSink, @unchecked Sendable {
 
+    static let queueBufferCount = 3
+    static let queueBufferDurationSeconds = 0.02
+    /// 至少等待队列全部预提交缓冲轮转一圈并追加 100ms 冲刷尾音，防止最后几十毫秒被截断。
+    static let drainSilentBufferCount = queueBufferCount + 5
+
     private let deviceName: String?
     private var audioQueue: AudioQueueRef?
-    private let ring: RingBuffer
+    private let ring: AudioPlaybackRingBuffer
     private var sourceSampleRate: Double = 16000
     private var isRunning = false
 
@@ -174,12 +214,13 @@ final class AudioBridge: PCMSink, @unchecked Sendable {
     private let workQueue = DispatchQueue(label: "com.miremote.audiobridge.work", qos: .userInitiated)
     /// 每次状态迁移自增；停机的后台排空完成后据此判断期间是否又来了新的 start（来了则取消停机）。
     private var generation = 0
+    private let activeGeneration = OSAllocatedUnfairLock(initialState: 0)
 
     /// - Parameter deviceName: 目标输出设备名前缀（如 "BlackHole 2ch"）；nil = 系统默认输出。
     init(deviceName: String?) {
         self.deviceName = deviceName
         // 几秒容量（按 16k 源速率算，实际以 float 存，容量给足）：4 秒
-        self.ring = RingBuffer(capacity: 16000 * 4)
+        self.ring = AudioPlaybackRingBuffer(capacity: 16000 * 4)
     }
 
     // MARK: PCMSink
@@ -188,15 +229,21 @@ final class AudioBridge: PCMSink, @unchecked Sendable {
         stateQueue.async { [self] in
             // S12：新的 start 使任何在途的停机失效（下方 stopped 的后台任务会据 generation 放弃）。
             generation += 1
+            activeGeneration.withLock { $0 = generation }
             guard !isRunning else { return }
-            sourceSampleRate = sampleRate
-            ring.clear()
-            // 若上一次 stop 的后台排空尚未真正停机，直接复用仍在运行的播放队列。
+            let effectiveRate = sampleRate > 0 ? sampleRate : 16000
+            // 若上一次 stop 的后台排空尚未真正停机，直接复用仍在运行的同采样率播放队列。
             if audioQueue != nil {
-                isRunning = true
-                NSLog("[AudioBridge] 复用运行中的播放队列（取消上一次停机）")
-                return
+                if sourceSampleRate == effectiveRate {
+                    ring.clear()
+                    isRunning = true
+                    NSLog("[AudioBridge] 复用运行中的播放队列（取消上一次停机）")
+                    return
+                }
+                disposeQueue()
             }
+            sourceSampleRate = effectiveRate
+            ring.clear()
             do {
                 try start()
                 isRunning = true
@@ -222,15 +269,16 @@ final class AudioBridge: PCMSink, @unchecked Sendable {
             isRunning = false
             generation += 1
             let gen = generation
+            activeGeneration.withLock { $0 = gen }
 
             workQueue.async { [self] in
-                // 缓冲已有数据才需排空 + 尾巴；已空则直接停机，不做无谓 sleep。
-                if ring.count > 0 {
-                    let deadline = Date().addingTimeInterval(2.0)
-                    while ring.count > 0 && Date() < deadline {
-                        Thread.sleep(forTimeInterval: 0.02)
-                    }
-                    Thread.sleep(forTimeInterval: 0.2) // 200ms 尾巴，防截尾
+                // 等 ring 见底且预提交进 AudioQueue 的尾音缓冲全部轮转播放完毕再停机；
+                // 空会话（未写入音频）会立刻满足条件并零等待停机。
+                let deadline = Date().addingTimeInterval(2.0)
+                while !ring.isDrained(requiredSilentReads: Self.drainSilentBufferCount),
+                      Date() < deadline,
+                      activeGeneration.withLock({ $0 }) == gen {
+                    Thread.sleep(forTimeInterval: Self.queueBufferDurationSeconds)
                 }
                 // 回到状态 queue 真正停机：期间若来了新的 start（generation 变了），取消本次停机。
                 stateQueue.async { [self] in
@@ -269,7 +317,7 @@ final class AudioBridge: PCMSink, @unchecked Sendable {
         var created: AudioQueueRef?
         try check(AudioQueueNewOutput(&format, { context, queue, buffer in
             guard let context else { return }
-            let ring = Unmanaged<RingBuffer>.fromOpaque(context).takeUnretainedValue()
+            let ring = Unmanaged<AudioPlaybackRingBuffer>.fromOpaque(context).takeUnretainedValue()
             let count = Int(buffer.pointee.mAudioDataBytesCapacity) / MemoryLayout<Float>.size
             ring.read(into: buffer.pointee.mAudioData.assumingMemoryBound(to: Float.self), count: count)
             buffer.pointee.mAudioDataByteSize = buffer.pointee.mAudioDataBytesCapacity
@@ -285,22 +333,23 @@ final class AudioBridge: PCMSink, @unchecked Sendable {
                     throw NSError(domain: "AudioBridge", code: -3,
                                   userInfo: [NSLocalizedDescriptionKey: "未找到输出设备 \(name)"])
                 }
-                var address = AudioObjectPropertyAddress(
-                    mSelector: kAudioDevicePropertyDeviceUID,
-                    mScope: kAudioObjectPropertyScopeGlobal,
-                    mElement: kAudioObjectPropertyElementMain
-                )
-                var uid: CFString?
-                var size = UInt32(MemoryLayout<CFString?>.size)
-                try withUnsafeMutablePointer(to: &uid) { pointer in
-                    try check(AudioObjectGetPropertyData(deviceID, &address, 0, nil, &size, pointer), "读取输出设备 UID")
-                    try check(AudioQueueSetProperty(queue, kAudioQueueProperty_CurrentDevice,
-                                                    pointer, size), "绑定输出设备")
+                let (maybeUID, uidStatus) = CoreAudioDevices.deviceUID(of: deviceID)
+                try check(uidStatus, "读取输出设备 UID")
+                guard let uid = maybeUID else {
+                    throw NSError(domain: "AudioBridge", code: -4,
+                                  userInfo: [NSLocalizedDescriptionKey: "输出设备 UID 为空"])
+                }
+                var unmanagedUID: Unmanaged<CFString>? = Unmanaged.passUnretained(uid)
+                try withExtendedLifetime(uid) {
+                    try withUnsafePointer(to: &unmanagedUID) { pointer in
+                        try check(AudioQueueSetProperty(queue, kAudioQueueProperty_CurrentDevice,
+                                                        pointer, UInt32(MemoryLayout<Unmanaged<CFString>?>.size)), "绑定输出设备")
+                    }
                 }
             }
             // 3 个 20ms 单声道缓冲；AudioQueue 负责向设备采样率/通道格式转换。
-            let byteCount = UInt32(sourceSampleRate * 0.02) * UInt32(MemoryLayout<Float>.size)
-            for _ in 0..<3 {
+            let byteCount = UInt32(sourceSampleRate * Self.queueBufferDurationSeconds) * UInt32(MemoryLayout<Float>.size)
+            for _ in 0..<Self.queueBufferCount {
                 var allocated: AudioQueueBufferRef?
                 try check(AudioQueueAllocateBuffer(queue, byteCount, &allocated), "分配播放缓冲")
                 guard let buffer = allocated else {
