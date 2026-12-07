@@ -372,6 +372,8 @@ final class VoiceBridgeApp: ATVVBridgeDelegate {
 
     func atvvDisconnected(error: String?) {
         log("断开连接\(error.map { ": \($0)" } ?? "")（自动重连中）")
+        // 断连可能先于 STOP。沿用语音结束路径清理本次会话，允许重连后的 START 读取新模式。
+        if cfgLock.withLock({ sessionActive }) { atvvVoiceStopped() }
         onConnection?(false, nil)
     }
 

@@ -1326,6 +1326,18 @@ enum SelfTest {
             remoteMic.atvvVoiceStopped()
             expect(remoteSink.startCount == 2 && remoteSink.writeCount == 2 && remoteSink.stopCount == 2,
                    "下一次语音会话采用更新后的麦克风模式")
+
+            remoteMic.configureVoiceMode(routeRemoteAudio: true, switchInput: false, doubao: false)
+            remoteMic.atvvVoiceStarted()
+            remoteMic.atvvDisconnected(error: nil)
+            expect(remoteSink.startCount == 3 && remoteSink.stopCount == 3,
+                   "活动语音会话断连时停止已启用的 PCM sink")
+
+            remoteMic.atvvVoiceStarted()
+            remoteMic.atvvAudioFrame(Data([0x00]), sync: nil)
+            remoteMic.atvvVoiceStopped()
+            expect(remoteSink.startCount == 4 && remoteSink.writeCount == 3 && remoteSink.stopCount == 4,
+                   "断连后的新 START 可以启动并结束新会话")
         }
 
         print(failures == 0 ? "SELF-TEST PASS" : "SELF-TEST FAIL (\(failures))")
