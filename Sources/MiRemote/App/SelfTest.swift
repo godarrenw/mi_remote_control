@@ -1284,26 +1284,20 @@ enum SelfTest {
                    "中断语音流保留上一段完整 WAV")
         }
 
-        // AudioPlaybackRingBuffer：即使缓冲刚被读空，仍需等预提交的静音周期走完才算排空
         do {
             let ring = AudioPlaybackRingBuffer(capacity: 128)
-            expect(ring.isDrained(requiredSilentReads: AudioBridge.drainSilentBufferCount),
-                   "空缓冲无需额外静音轮次即可停机")
+            expect(ring.prepareToStop() == .noAudio, "零帧语音流可以直接停机")
+            ring.beginRendering()
             ring.write([0.25, -0.25])
-            var out = [Float](repeating: 0, count: 4)
-            let read = out.withUnsafeMutableBufferPointer { buf in
-                ring.read(into: buf.baseAddress!, count: 4)
-            }
-            expect(read == 2 && ring.count == 0
-                   && !ring.isDrained(requiredSilentReads: AudioBridge.drainSilentBufferCount),
-                   "读空有效音频后仍需等待预提交 AudioQueue 缓冲排空")
-            for _ in 0..<AudioBridge.drainSilentBufferCount {
-                out.withUnsafeMutableBufferPointer { buf in
-                    _ = ring.read(into: buf.baseAddress!, count: 4)
+            var out = [Float](repeating: -1, count: 4)
+            out.withUnsafeMutableBufferPointer { buffer in
+                ring.submit(into: buffer.baseAddress!, count: buffer.count) {
+                    expect(ring.prepareToStop() == .waitingForSamples,
+                           "最后一批音频提交期间继续等待")
                 }
             }
-            expect(ring.isDrained(requiredSilentReads: AudioBridge.drainSilentBufferCount),
-                   "经历足够静音回调后判定尾音排空")
+            expect(out == [0.25, -0.25, 0, 0] && ring.prepareToStop() == .ready,
+                   "尾音交给 AudioQueue 后可以请求异步停机")
         }
 
         // 语音触发状态机：tap 只在按下发键、松开不补发；double 保持双击开始 / 单击结束。
