@@ -5,9 +5,7 @@ import CoreAudio
 /// 这样跟随系统默认麦克风的应用（豆包输入法等）无需任何手动设置。
 enum DefaultInput {
 
-    private static var savedDevice: AudioDeviceID?
-    /// 正常会话在 ATVV 队列操作；退出时还可能与已开始执行的延迟恢复 work 交错。
-    /// 锁住 engage/restore 的完整读改写，保证重复恢复幂等且无静态变量数据竞争。
+    private static var selection = DefaultInputSelection()
     private static let stateLock = NSLock()
 
     private static func address(_ selector: AudioObjectPropertySelector) -> AudioObjectPropertyAddress {
@@ -57,23 +55,36 @@ enum DefaultInput {
         return nil
     }
 
-    /// 语音开始：默认输入切到 deviceName，记住原设备。已切过则幂等。
     static func engage(deviceName: String) -> Bool {
-        stateLock.lock()
-        defer { stateLock.unlock() }
-        guard let target = findInputDevice(named: deviceName) else { return false }
-        let cur = currentDefault()
-        if cur == target { return true }
-        guard setDefault(target) else { return false }
-        if savedDevice == nil { savedDevice = cur }
+        stateLock.withLock {
+            guard let target = findInputDevice(named: deviceName) else { return false }
+            return selection.engage(target: target, current: currentDefault(), set: setDefault)
+        }
+    }
+
+    static func restore() {
+        stateLock.withLock {
+            selection.restore(current: currentDefault(), set: setDefault)
+        }
+    }
+}
+
+/// 只归还 MiRemote 切换后仍在使用的输入设备，用户改选时放弃旧设备。
+struct DefaultInputSelection {
+    private var saved: (previous: AudioDeviceID, target: AudioDeviceID)?
+
+    mutating func engage(target: AudioDeviceID, current: AudioDeviceID?,
+                         set: (AudioDeviceID) -> Bool) -> Bool {
+        guard let current else { return false }
+        if current == target { return true }
+        guard set(target) else { return false }
+        let previous = saved.flatMap { $0.target == current ? $0.previous : nil } ?? current
+        saved = (previous, target)
         return true
     }
 
-    /// 语音结束：还原原默认输入。
-    static func restore() {
-        stateLock.lock()
-        defer { stateLock.unlock() }
-        if let dev = savedDevice { _ = setDefault(dev) }
-        savedDevice = nil
+    mutating func restore(current: AudioDeviceID?, set: (AudioDeviceID) -> Bool) {
+        defer { saved = nil }
+        if let saved, current == saved.target { _ = set(saved.previous) }
     }
 }

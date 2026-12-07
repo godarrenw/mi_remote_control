@@ -1218,6 +1218,58 @@ enum SelfTest {
             expect(bad.keyName == "fn" && bad.mode == .tap, "CLI 坏值安全回落配置值")
         }
 
+        do {
+            let cfg = VoiceTriggerConfig(keyName: "f13", mode: .tap, imeBundlePrefix: nil)
+            let other = VoiceTriggerConfig(keyName: "fn", mode: .tap, imeBundlePrefix: nil)
+            var context = VoiceTriggerContext(processID: 101, config: cfg)
+            var keys: [VoiceTriggerConfig] = []
+            var releases: [Bool] = []
+            var inputSwitches = 0
+            var inputRestores = 0
+            var work: [(DispatchTimeInterval, DispatchWorkItem)] = []
+            var nowNs: UInt64 = 0
+            let voice = VoiceBridgeApp(
+                outputName: nil, wavPath: nil, gainDB: 0, verbose: false,
+                switchInput: true, doubao: true, sinkOverride: RecordingPCMSink(),
+                io: VoiceBridgeApp.VoiceIO(
+                    engageMic: { _ in inputSwitches += 1; return true },
+                    restoreMic: { inputRestores += 1 },
+                    begin: { context, _ in keys.append(context.config) }, end: { releases.append($0) },
+                    cancel: {}, shutdown: {}
+                ),
+                schedule: { work.append(($0, $1)) },
+                nowNs: { nowNs }
+            )
+            voice.resolveTriggerContext = { context }
+            func pressVoice() {
+                nowNs += 1_000_000_000
+                voice.queue.sync {
+                    voice.atvvVoiceStarted()
+                    voice.atvvAudioFrame(Data([0]), sync: nil)
+                    voice.atvvVoiceStopped()
+                }
+            }
+
+            pressVoice()
+            expect(!work.contains { $0.0 == .milliseconds(1_200) } && releases == [true],
+                   "tap 第一击松手后保留默认输入和输入法")
+            context = VoiceTriggerContext(processID: 202, config: other)
+            pressVoice()
+            expect(keys == [cfg] && inputSwitches == 1,
+                   "tap 跨 App 不发快捷键也不重新切换默认输入")
+            context = VoiceTriggerContext(processID: 101, config: other)
+            pressVoice()
+            voice.queue.sync { work.first { $0.0 == .milliseconds(1_200) }?.1.perform() }
+            expect(keys == [cfg, cfg] && releases == [true, false] && inputRestores == 1,
+                   "tap 切回时沿用原快捷键，结束后恢复默认输入")
+
+            var selection = DefaultInputSelection()
+            let switched = selection.engage(target: 2, current: 1) { $0 == 2 }
+            var restored = false
+            selection.restore(current: 3) { _ in restored = true; return true }
+            expect(switched && !restored, "手动改选默认输入后保留用户的选择")
+        }
+
         // CZ-5. 模式 B 的契约是「只触发、不碰音频」：即使收到遥控器音频帧，
         // 也不能启动、写入或停止 BlackHole sink；模式 A 保持完整音频生命周期。
         do {

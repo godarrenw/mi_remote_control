@@ -43,9 +43,67 @@ enum VoiceTriggerRouting {
     }
 }
 
-enum VoiceTrigger {
+struct VoiceTriggerContext: Equatable {
+    let processID: pid_t?
+    let config: VoiceTriggerConfig
+}
 
-    static var config = VoiceTriggerConfig()
+/// CGEvent 热键是全局发送的。用发起进程识别会话，避免把结束热键发给另一个 App。
+struct TapVoiceSession {
+    static let timeoutSeconds = 60
+    private static let debounceNs: UInt64 = 250_000_000
+
+    enum Press: Equatable {
+        case startTap(VoiceTriggerConfig)
+        case stopTap(VoiceTriggerConfig)
+        case other(VoiceTriggerConfig)
+        case ignored
+        case blockedByForeground
+
+        var config: VoiceTriggerConfig? {
+            switch self {
+            case .startTap(let config), .stopTap(let config), .other(let config): return config
+            case .ignored, .blockedByForeground: return nil
+            }
+        }
+
+        var canSwitchMic: Bool {
+            switch self {
+            case .startTap, .other: return true
+            case .stopTap, .ignored, .blockedByForeground: return false
+            }
+        }
+    }
+
+    private var opener: VoiceTriggerContext?
+    private var lastTap: (context: VoiceTriggerContext, atNs: UInt64)?
+
+    var isOpen: Bool { opener != nil }
+
+    mutating func press(_ current: VoiceTriggerContext, nowNs: UInt64) -> Press {
+        if let opener, current.processID != opener.processID { return .blockedByForeground }
+        let context = opener ?? current
+        guard context.config.mode == .tap else { return .other(context.config) }
+        if let lastTap, lastTap.context == context, nowNs &- lastTap.atNs < Self.debounceNs {
+            return .ignored
+        }
+        lastTap = (context, nowNs)
+        if opener != nil {
+            opener = nil
+            return .stopTap(context.config)
+        }
+        opener = context
+        return .startTap(context.config)
+    }
+
+    mutating func reset() -> Bool {
+        let wasOpen = isOpen
+        self = TapVoiceSession()
+        return wasOpen
+    }
+}
+
+enum VoiceTrigger {
 
     private static var savedInputSource: TISInputSource?
     private static let queue = DispatchQueue(label: "com.miremote.voicetrigger")
@@ -95,8 +153,8 @@ enum VoiceTrigger {
     /// （否则旧恢复会在新会话中途切回旧输入法并清掉保存状态）。仅在 queue 上读写。
     private static var restoreGeneration = 0
 
-    private static func restoreIMEIfNeeded(_ cfg: VoiceTriggerConfig) {
-        guard cfg.imeBundlePrefix != nil else { return }
+    private static func restoreIMEIfNeeded() {
+        guard savedInputSource != nil else { return }
         let gen = restoreGeneration
         queue.asyncAfter(deadline: .now() + 4.0) { // 等识别文本完全上屏再还原，过早切走会把语音条孤儿化
             guard gen == restoreGeneration else { return } // 新会话已开始，本次恢复作废
@@ -156,9 +214,9 @@ enum VoiceTrigger {
     private static var sessionConfig: VoiceTriggerConfig?
 
     /// 遥控器语音键按下
-    static func begin(config newConfig: VoiceTriggerConfig? = nil) {
+    static func begin(_ context: VoiceTriggerContext, currentProcess: @escaping () -> pid_t?) {
         queue.async {
-            let cfg = newConfig ?? config
+            let cfg = context.config
             restoreGeneration &+= 1          // 作废前一会话在途的 IME 延迟恢复
             releaseWork?.cancel()
             releaseWork = nil
@@ -168,7 +226,6 @@ enum VoiceTrigger {
                 isDown = false
                 sessionConfig = nil
             }
-            config = cfg
             switch cfg.mode {
             case .hold:
                 if isDown { return } // 抖动合并：同配置仍按着，无需重按
@@ -179,6 +236,11 @@ enum VoiceTrigger {
                 downAtNs = DispatchTime.now().uptimeNanoseconds
             case .tap:
                 switchIMEIfNeeded(cfg)
+                // 输入法准备可能已等待一段时间，发全局事件前重新检查前台进程。
+                guard currentProcess() == context.processID else {
+                    restoreIMEIfNeeded()
+                    return
+                }
                 sessionConfig = cfg
                 tap(cfg)
             case .double:
@@ -190,9 +252,9 @@ enum VoiceTrigger {
     }
 
     /// 遥控器语音键松开
-    static func end() {
+    static func end(keepTapOpen: Bool) {
         queue.async {
-            let cfg = sessionConfig ?? config   // 一律按会话锁存配置对称收尾
+            guard let cfg = sessionConfig else { return }
             switch cfg.mode {
             case .hold:
                 guard isDown else { return }
@@ -203,20 +265,32 @@ enum VoiceTrigger {
                     post(down: false, config: cfg)
                     isDown = false
                     sessionConfig = nil
-                    restoreIMEIfNeeded(cfg)
+                    restoreIMEIfNeeded()
                 }
                 releaseWork = work
                 queue.asyncAfter(deadline: .now() + .milliseconds(wait), execute: work)
-            case .tap, .double:
+            case .tap:
+                sessionConfig = nil
+                if !keepTapOpen { restoreIMEIfNeeded() }
+            case .double:
                 tap(cfg)
                 sessionConfig = nil
-                restoreIMEIfNeeded(cfg)
+                restoreIMEIfNeeded()
+            }
+        }
+    }
+
+    /// 外部工具可能已手动停止，清理时只回收 MiRemote 自己掌握的状态。
+    static func cancel() {
+        queue.async {
+            if let saved = shutdownLocked() {
+                _ = onMain { TISSelectInputSource(saved) }
             }
         }
     }
 
     /// 进程退出专用同步收尾：不等最短按住/去抖/IME 延迟，立即对称释放本会话
-    /// 的触发键、关闭 tap/double 会话并取回待恢复输入法。返回时全局键态已清理。
+    /// 的 hold 触发键、关闭 double 会话并取回待恢复输入法。
     static func shutdown() {
         let inputSourceToRestore: TISInputSource?
         if Thread.isMainThread {
@@ -252,13 +326,11 @@ enum VoiceTrigger {
             switch cfg.mode {
             case .hold:
                 if isDown { post(down: false, config: cfg) }
-            case .tap, .double:
-                // 两种模式的结束动作都是单击一次。
+            case .tap:
+                break
+            case .double:
                 tap(cfg)
             }
-        } else if isDown {
-            // 防御性兜底：旧状态没有锁存配置时仍用当前配置释放。
-            post(down: false, config: config)
         }
         isDown = false
         sessionConfig = nil
