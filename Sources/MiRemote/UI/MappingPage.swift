@@ -179,9 +179,12 @@ struct MappingPage: View {
                 SettingsGroup(title: "手势（按住 OK + 方向键）") {
                     ForEach(Array(zip(["up", "down", "left", "right"],
                                       ["arrow.up", "arrow.down", "arrow.left", "arrow.right"])), id: \.0) { dir, sym in
+                        let globalGesture = model.currentProfile == "global" ? nil
+                            : model.config.profiles["global"]?[RemoteKey.ok.rawValue]?.gesture?[dir]
                         if dir != "up" { RowDivider() }
                         SettingsRow(icon: sym, iconColor: .teal, title: gestureTitle(dir)) {
-                            ActionPicker(action: binding.gesture?[dir], isGesture: true) { new in
+                            ActionPicker(action: binding.gesture?[dir], isGesture: true,
+                                         inheritedGesture: globalGesture == Action.none ? nil : globalGesture) { new in
                                 model.updateBinding(for: key) { b in
                                     var g = b.gesture ?? [:]
                                     if let new { g[dir] = new } else { g.removeValue(forKey: dir) }

@@ -126,6 +126,7 @@ struct ShortcutRecorderSheet: View {
 struct ActionPicker: View {
     var action: Action?
     var isGesture = false
+    var inheritedGesture: Action? = nil
     var onChange: (Action?) -> Void
 
     @State private var showRecorder = false
@@ -133,10 +134,21 @@ struct ActionPicker: View {
     @State private var shellText = ""
     @State private var showMacro = false
 
+    private var selectionLabel: String {
+        if isGesture, action == Action.none { return "已禁用" }
+        if action == nil, let inheritedGesture {
+            return "继承全局 · \(ActionSummary.describe(inheritedGesture))"
+        }
+        return ActionSummary.describe(action)
+    }
+
     var body: some View {
         Menu {
             // 高频动作在前，进阶项靠后（渐进披露）；覆盖 Contracts.Action 全部类型
-            Button("无") { onChange(nil) }
+            Button(inheritedGesture == nil ? "无" : "继承全局") { onChange(nil) }
+            if inheritedGesture != nil {
+                Button("禁用手势") { onChange(Action.none) }
+            }
             Button("发送按键…") { showRecorder = true }
                 .help("录制一个真实键盘快捷键，按遥控键时替你按下")
             Menu("系统功能") {
@@ -196,7 +208,7 @@ struct ActionPicker: View {
                 }
             }
         } label: {
-            Text(ActionSummary.describe(action))
+            Text(selectionLabel)
                 .lineLimit(1)
                 .frame(minWidth: 130, alignment: .leading)
         }

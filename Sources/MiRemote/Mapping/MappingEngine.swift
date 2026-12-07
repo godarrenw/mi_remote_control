@@ -364,7 +364,7 @@ final class MappingEngine: @unchecked Sendable {
         if isDirection(key), let dir = gestureDirection(key) {
             let okState = states[.ok] ?? KeyState()
             if okState.phase == .down,
-               let gestureAction = binding(for: .ok)?.gesture?[dir] {
+               let gestureAction = binding(for: .ok)?.gesture?[dir], gestureAction != .none {
                 // 抑制 ok：作废其 hold 定时器 + 标记松开不产出 tap。
                 var ok = okState
                 ok.seq &+= 1
@@ -837,6 +837,25 @@ extension MappingEngine {
             down(e, .up); up(e, .up); up(e, .ok)
             expect(r.actions == [.system("mission_control")], "E2 gesture remains available after hold")
             expect(d.layers == [1, 0], "E2 mode still exits cleanly")
+        }
+
+        // 场景 E3：场景覆盖可禁用一个继承的手势，方向和 OK 保留原有按键语义。
+        do {
+            let (e, r, _, c) = makeEngine()
+            var config = makeTestConfig()
+            config.profiles["com.example"] = ["ok": KeyBinding(gesture: ["up": .none])]
+            e.setConfig(config)
+            e.setActiveProfile("com.example")
+            down(e, .ok); down(e, .up); up(e, .up); up(e, .ok)
+            c.advance(200)
+            expect(r.actions == [.keyStroke(key: "up_arrow", mods: []),
+                                 .keyStroke(key: "return", mods: [])],
+                   "E3 explicit none disables inherited gesture without swallowing keys")
+
+            r.actions.removeAll()
+            e.setActiveProfile(nil)
+            down(e, .ok); down(e, .up); up(e, .up); up(e, .ok)
+            expect(r.actions == [.system("mission_control")], "E3 global gesture stays active")
         }
 
         // 场景 F：tv 长按锁定层2，再长按解锁回层0；tv 的 tap(volume_up) 从不发。
