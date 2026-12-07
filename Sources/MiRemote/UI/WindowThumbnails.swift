@@ -48,6 +48,16 @@ final class WindowThumbnailCache {
             && outputSize(for: .zero).0 == 320
     }
 
+    /// 取消仍在飞的异步缩略图抓取（浮层关闭时调用）。
+    func cancel() {
+        generation += 1
+    }
+
+    /// 清除已关闭窗口的旧缩略图缓存。
+    func prune(keeping existing: Set<CGWindowID>) {
+        cache = cache.filter { existing.contains($0.key) }
+    }
+
     /// 异步抓取；每抓到一张回调一次（主线程）。再次调用会让上一轮的迟到结果作废。
     func capture(_ ids: [CGWindowID], onImage: @escaping (CGWindowID, NSImage) -> Void) {
         generation += 1
@@ -58,7 +68,9 @@ final class WindowThumbnailCache {
         Task { @MainActor in
             guard let content = try? await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: false)
             else { log("缩略图：SCShareableContent 不可用（屏幕录制权限？）"); return }
-            let byID = Dictionary(uniqueKeysWithValues: content.windows.map { ($0.windowID, $0) })
+            guard gen == self.generation else { return }
+            let byID = Dictionary(content.windows.map { ($0.windowID, $0) },
+                                  uniquingKeysWith: { first, _ in first })
             await withTaskGroup(of: (CGWindowID, CGImage?).self) { group in
                 for id in wanted {
                     guard let scWindow = byID[id] else { continue }

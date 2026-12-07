@@ -398,21 +398,49 @@ enum SelfTest {
             expect(WindowSwitcher.orderByMRU(wins, mru: []).map(\.windowID) == [11, 22, 33], "无 MRU 保持 z 序")
         }
         do {
-            // 幽灵过滤：Ghostty 一窗三标签实测——可见 5271 在 AX 里；隐藏 584/4063/2987 里 4063 与 2987 同名，
+            // 幽灵过滤与降级：Ghostty 一窗三标签实测——可见 5271 在 AX 里；隐藏 584/4063/2987 里 4063 与 2987 同名，
             // 标签栏里该标题只有一个 → 只放行一个；无对应标签的隐藏窗口全部丢弃。
             typealias W = WindowSwitcher.WindowInfo
             let wins = [W(pid: 1, windowID: 5271, title: "B"), W(pid: 1, windowID: 4063, title: "C"),
                         W(pid: 1, windowID: 2987, title: "C"), W(pid: 1, windowID: 584, title: "A"),
                         W(pid: 1, windowID: 999, title: "zombie")]
-            let kept = WindowSwitcher.filterHiddenByTabs(wins, axWindowIDs: [5271], tabTitles: ["A", "B", "C"])
+            let kept = WindowSwitcher.filterGroupWindows(wins, axWindowIDs: [5271], tabTitles: ["A", "B", "C"], hasWindowIDAPI: true)
                 .map(\.windowID)
             expect(kept == [5271, 4063, 584], "隐藏标签页按标签配额放行、幽灵窗口丢弃")
             // 可见窗口自身的标题也占配额：标签 B 已被可见 5271 占用，隐藏的同名 B 不放行
-            let dup = WindowSwitcher.filterHiddenByTabs([wins[0], W(pid: 1, windowID: 7, title: "B")],
-                                                        axWindowIDs: [5271], tabTitles: ["B"]).map(\.windowID)
+            let dup = WindowSwitcher.filterGroupWindows([wins[0], W(pid: 1, windowID: 7, title: "B")],
+                                                        axWindowIDs: [5271], tabTitles: ["B"], hasWindowIDAPI: true).map(\.windowID)
             expect(dup == [5271], "可见窗口占用同名标签配额")
+            // 私有 ID API 缺失、无 AX 窗口或无原生标签栏（跨 Space 多窗）时保留全部窗口
+            expect(WindowSwitcher.filterGroupWindows(wins, axWindowIDs: [5271], tabTitles: [], hasWindowIDAPI: true).count == wins.count,
+                   "无标签栏 App 保留跨 Space 窗口")
+            expect(WindowSwitcher.filterGroupWindows(wins, axWindowIDs: [5271], tabTitles: ["A"], hasWindowIDAPI: false).count == wins.count,
+                   "缺失私有 ID 符号时降级保留窗口")
         }
-        expect(SkyLightFocus.available, "SkyLight 置前符号可解析（缺失时其他 Space 窗口无法切换）")
+        do {
+            // 激活规划：同名隐藏标签页优先按标签按钮切换，不被不同 ID 的同名可见窗截胡
+            typealias W = WindowSwitcher.WindowInfo
+            typealias C = WindowSwitcher.AXWindowCandidate
+            let targetTab = W(pid: 1, windowID: 200, title: "zsh")
+            let plan = WindowSwitcher.planActivation(
+                target: targetTab,
+                axWindows: [C(index: 0, windowID: 100, title: "zsh")],
+                tabButtonTitles: ["zsh", "zsh"]
+            )
+            expect(plan == .pressTabs(indices: [0, 1], fallbackAXIndex: nil), "同名隐藏标签不被同名可见窗口截胡")
+            expect(WindowSwitcher.planActivation(target: targetTab,
+                                                 axWindows: [C(index: 0, windowID: 100, title: "zsh")],
+                                                 tabButtonTitles: []) == .skyLight,
+                   "不同 ID 同名窗口无标签时走 SkyLight 兜底")
+            expect(WindowSwitcher.planActivation(target: targetTab,
+                                                 axWindows: [C(index: 0, windowID: nil, title: "zsh")],
+                                                 tabButtonTitles: []) == .raiseAXWindow(index: 0),
+                   "私有 AX 符号缺失时退回标题匹配")
+        }
+        expect(PrivateAXWindow.loadSymbol(open: { _ in nil }) == nil, "PrivateAXWindow 库缺失时安全降级")
+        expect(SkyLightFocus.loadSymbols(open: { _ in nil }) == nil
+               && !SkyLightFocus.focus(pid: 1, windowID: 1, symbols: nil),
+               "SkyLightFocus 符号缺失时静默降级")
         expect(WindowMRU.selfCheck(), "WindowMRU 压栈/清理自测")
         do {
             // 分组：MRU 序 [G1, Chrome, G2, G3, Feishu] → 同 App 紧挨：[G1, G2, G3, Chrome, Feishu]；

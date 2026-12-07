@@ -585,7 +585,7 @@ final class KeyMapperApp: MappingEngineDelegate {
             engine.setActiveProfile(front.bundleIdentifier)
             onActiveApplication?(front.bundleIdentifier)
         }
-        WindowSwitcher.mruProvider = { [weak self] in self?.windowMRU.snapshot() ?? [] }
+        WindowSwitcher.setMRUProvider { [weak self] in self?.windowMRU.snapshot() ?? [] }
         if Thread.isMainThread {
             windowMRU.start()
         } else {
@@ -614,8 +614,13 @@ final class KeyMapperApp: MappingEngineDelegate {
             NSWorkspace.shared.notificationCenter.removeObserver(activateObserver)
         }
         activateObserver = nil
-        windowMRU.stop()
-        WindowSwitcher.mruProvider = nil
+        if Thread.isMainThread {
+            windowMRU.stop()
+        } else {
+            let mru = windowMRU
+            DispatchQueue.main.async { mru.stop() }
+        }
+        WindowSwitcher.setMRUProvider(nil)
     }
 
     deinit { invalidate() }

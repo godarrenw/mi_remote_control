@@ -1,6 +1,7 @@
 import AppKit
 import ApplicationServices
 import CoreGraphics
+import os
 
 /// 窗口切换（DESIGN §4.2）：
 ///   - scope "app"   ：同 app 多窗口循环（AX 枚举 → 下一个 → AXRaise）
@@ -8,7 +9,7 @@ import CoreGraphics
 /// AX 调用失败一律静默降级为 NSRunningApplication.activate()，全程不抛异常。
 /// 需要「辅助功能」权限（AXRaise）；无「屏幕录制」权限时窗口标题可能为空。
 ///
-/// 目标窗口定位以 **CGWindowID** 为准（私有符号 `_AXUIElementGetWindow`，AltTab/yabai 同款），
+/// 目标窗口定位以 **CGWindowID** 为准（私有符号 `_AXUIElementGetWindow` 动态解析，AltTab/yabai 同款），
 /// 标题只做最后兜底——同 App 多窗口标题相同/为空时，按标题匹配会把三个窗口切成同一个（2026-08-26 实测 bug）。
 enum WindowSwitcher {
 
@@ -23,10 +24,9 @@ enum WindowSwitcher {
 
     // MARK: - AX ↔ CGWindowID
 
-    /// AX 窗口元素对应的 CGWindowID；私有 API 失败返回 nil（此时退回标题匹配）。
+    /// AX 窗口元素对应的 CGWindowID；私有 API 缺失或失败返回 nil（此时退回标题匹配）。
     static func windowID(of element: AXUIElement) -> CGWindowID? {
-        var wid: CGWindowID = 0
-        return _AXUIElementGetWindow(element, &wid) == .success && wid != 0 ? wid : nil
+        PrivateAXWindow.windowID(of: element)
     }
 
     /// 某 App 当前聚焦窗口的 CGWindowID（MRU 压栈用）。
@@ -38,7 +38,7 @@ enum WindowSwitcher {
         return windowID(of: ref as! AXUIElement)
     }
 
-    /// 在 App 的 AX 窗口列表里定位目标：ID 精确匹配 → 标题兜底。
+    /// 在 App 的 AX 窗口列表里定位目标：ID 精确匹配；仅当元素拿不到 windowID 时才按标题兜底。
     static func axWindow(for target: WindowInfo, app: NSRunningApplication) -> AXUIElement? {
         let axApp = AXUIElementCreateApplication(app.processIdentifier)
         var winsRef: CFTypeRef?
@@ -47,10 +47,48 @@ enum WindowSwitcher {
         if let byID = wins.first(where: { windowID(of: $0) == target.windowID }) { return byID }
         guard !target.title.isEmpty else { return nil }
         return wins.first { w in
-            var t: CFTypeRef?
-            return AXUIElementCopyAttributeValue(w, kAXTitleAttribute as CFString, &t) == .success
-                && (t as? String) == target.title
+            windowID(of: w) == nil && axString(w, kAXTitleAttribute) == target.title
         }
+    }
+
+    struct AXWindowCandidate: Equatable {
+        let index: Int
+        let windowID: CGWindowID?
+        let title: String
+    }
+
+    enum ActivationPlan: Equatable {
+        case raiseAXWindow(index: Int)
+        case pressTabs(indices: [Int], fallbackAXIndex: Int?)
+        case skyLight
+    }
+
+    /// 窗口前置决策纯逻辑：
+    ///   1) AX 列表内 ID 精确命中 → 直接前置该 AX 窗口；
+    ///   2) 先在 AXTabGroup 里按标题匹配标签页（避免可见窗口以同名截胡隐藏标签页）；
+    ///   3) 无可用标签页时，仅对 `windowID == nil` 的 AX 窗口做标题兜底；
+    ///   4) 仍未命中（其他 Space）→ SkyLight 置前。
+    static func planActivation(target: WindowInfo,
+                               axWindows: [AXWindowCandidate],
+                               tabButtonTitles: [String]) -> ActivationPlan {
+        if let exact = axWindows.first(where: { $0.windowID == target.windowID }) {
+            return .raiseAXWindow(index: exact.index)
+        }
+        let unknownIDTitleMatch: Int? = target.title.isEmpty ? nil : axWindows.first(where: {
+            $0.windowID == nil && $0.title == target.title
+        })?.index
+        if !target.title.isEmpty {
+            let tabIndices = tabButtonTitles.enumerated().compactMap {
+                $0.element == target.title ? $0.offset : nil
+            }
+            if !tabIndices.isEmpty {
+                return .pressTabs(indices: tabIndices, fallbackAXIndex: unknownIDTitleMatch)
+            }
+        }
+        if let fallback = unknownIDTitleMatch {
+            return .raiseAXWindow(index: fallback)
+        }
+        return .skyLight
     }
 
     // MARK: - 原生标签页（AXTabGroup）
@@ -88,7 +126,14 @@ enum WindowSwitcher {
         for k in kids { collectTabButtons(k, depth: depth + 1, into: &out) }
     }
 
-    /// 幽灵条目过滤纯逻辑（自测覆盖）：AX 列表里没有的窗口（隐藏标签页 / 已关闭但残留的 NSWindow），
+    /// 分组窗口过滤纯逻辑：仅在私有 ID API 可用、当前 App 暴露了 AX 窗口且存在原生标签栏时过滤幽灵窗口，
+    /// 保证无 AX 权限、无私有符号或无原生标签页（跨 Space 多窗）场景下不误删任何有效窗口。
+    static func filterGroupWindows(_ group: [WindowInfo], axWindowIDs: Set<CGWindowID>,
+                                   tabTitles: [String], hasWindowIDAPI: Bool) -> [WindowInfo] {
+        guard hasWindowIDAPI, !axWindowIDs.isEmpty, !tabTitles.isEmpty else { return group }
+        if group.allSatisfy({ axWindowIDs.contains($0.windowID) }) { return group }
+        return filterHiddenByTabs(group, axWindowIDs: axWindowIDs, tabTitles: tabTitles)
+    }
     /// 只按「同标题标签按钮数 − 同标题可见 AX 窗口数」放行，多出来的按 z 序丢弃。
     static func filterHiddenByTabs(_ wins: [WindowInfo], axWindowIDs: Set<CGWindowID>,
                                    tabTitles: [String]) -> [WindowInfo] {
@@ -189,7 +234,16 @@ enum WindowSwitcher {
     // MARK: - 执行入口
 
     /// 窗口级 MRU 数据源（KeyMapperApp 启动时注入 `WindowMRU.snapshot`）；未注入时退回 z 序。
-    nonisolated(unsafe) static var mruProvider: (() -> [CGWindowID])?
+    private static let mruProviderLock = OSAllocatedUnfairLock<(() -> [CGWindowID])?>(initialState: nil)
+    private static let pressGeneration = OSAllocatedUnfairLock<UInt64>(initialState: 0)
+
+    static func setMRUProvider(_ provider: (() -> [CGWindowID])?) {
+        mruProviderLock.withLock { $0 = provider }
+    }
+
+    static func currentMRU() -> [CGWindowID] {
+        mruProviderLock.withLock { $0?() } ?? []
+    }
 
     static func cycle(scope: String) {
         scope == "global" ? cycleGlobal() : cycleApp()
@@ -214,9 +268,9 @@ enum WindowSwitcher {
         raise(wins[nextIndex(after: current, count: wins.count)], app: app)
     }
 
-    /// 全局 MRU 循环：z 序第二个（≈上一个用过的）窗口所属 app 前置 + 按标题 AXRaise 精确定位。
+    /// 全局 MRU 循环：z 序第二个（≈上一个用过的）窗口所属 app 前置 + 按 ID/标签/SkyLight 精确定位。
     private static func cycleGlobal() {
-        let ordered = orderByMRU(allWindows(), mru: mruProvider?() ?? [])
+        let ordered = orderByMRU(allWindows(), mru: currentMRU())
         guard let target = pickGlobalTarget(ordered),
               let app = NSRunningApplication(processIdentifier: target.pid) else { return }
         activateApplication(app) { activeApp in
@@ -244,7 +298,7 @@ enum WindowSwitcher {
     /// - false：当前用户会话的所有 App 窗口，跨全部 Space/桌面。
     /// 返回 (条目, 默认选中下标)。条目按 App 分组、App 按最近使用排；默认选中=上一个用过的窗口。
     static func pickerEntries(currentAppOnly: Bool, frontPid: pid_t?) -> (entries: [PickerEntry], selected: Int) {
-        let mruOrdered = orderByMRU(dropGhosts(allWindows()), mru: mruProvider?() ?? [])
+        let mruOrdered = orderByMRU(dropGhosts(allWindows()), mru: currentMRU())
             .filter { !currentAppOnly || $0.pid == frontPid }
         let grouped = groupByApp(mruOrdered)
         let entries: [PickerEntry] = grouped.compactMap { info in
@@ -257,8 +311,9 @@ enum WindowSwitcher {
         return (entries, defaultSelection(grouped: kept, mruOrdered: mruOrdered.filter { w in kept.contains { $0.windowID == w.windowID } }))
     }
 
-    /// 按 App 过滤幽灵条目：只对「有 AX 列表之外窗口」的 App 才去查标签栏（AX 往返有成本）。
+    /// 按 App 过滤幽灵条目：只对「存在 AX 列表之外窗口且支持原生标签栏」的 App 才过滤。
     static func dropGhosts(_ wins: [WindowInfo]) -> [WindowInfo] {
+        guard PrivateAXWindow.available else { return wins }
         var byPid: [pid_t: [WindowInfo]] = [:]
         var order: [pid_t] = []
         for w in wins {
@@ -269,12 +324,13 @@ enum WindowSwitcher {
         for pid in order {
             let group = byPid[pid]!
             let axIDs = Set(axWindowIDs(pid: pid))
-            if group.allSatisfy({ axIDs.contains($0.windowID) }) {
+            if axIDs.isEmpty || group.allSatisfy({ axIDs.contains($0.windowID) }) {
                 group.forEach { keep.insert($0.windowID) }
                 continue
             }
             let titles = tabButtons(pid: pid).map(\.title)
-            filterHiddenByTabs(group, axWindowIDs: axIDs, tabTitles: titles).forEach { keep.insert($0.windowID) }
+            filterGroupWindows(group, axWindowIDs: axIDs, tabTitles: titles, hasWindowIDAPI: true)
+                .forEach { keep.insert($0.windowID) }
         }
         return wins.filter { keep.contains($0.windowID) }
     }
@@ -324,68 +380,151 @@ enum WindowSwitcher {
         }
     }
 
-    /// App 已前置后精确前置目标窗口，三级：
-    ///   ① AX 窗口按 ID 命中 → 取消最小化 + AXRaise + 设主窗口/焦点；
-    ///   ② 命不中（隐藏标签页）→ 按标题找标签按钮 AXPress；同名多个时逐个按并用焦点窗口 ID 核对；
-    ///   ③ 标签也没有（其他 Space 的窗口，AX 不可见）→ SkyLight 按窗口 ID 置前（AltTab 同款，best-effort）。
+    /// App 已前置后精确前置目标窗口，按 `planActivation` 分四级执行：
+    ///   ① AX 窗口按 CGWindowID 精确命中 → 取消最小化 + AXRaise + 设主窗口/焦点；
+    ///   ② 命不中 → 先按标题匹配 AXTabGroup 标签按钮逐个 AXPress 并核对焦点窗口 ID（防同名可见窗截胡隐藏标签）；
+    ///   ③ 仅当 AX 窗口拿不到 windowID（私有符号缺失）时再按标题兜底；
+    ///   ④ 仍不中（其他 Space 的窗口，AX 不可见）→ SkyLight 按窗口 ID 置前（best-effort）。
     private static func raiseMatchingWindow(_ target: WindowInfo, app: NSRunningApplication) {
-        if let w = axWindow(for: target, app: app) {
-            var minimized: CFTypeRef?
-            if AXUIElementCopyAttributeValue(w, kAXMinimizedAttribute as CFString, &minimized) == .success,
-               (minimized as? Bool) == true {
-                AXUIElementSetAttributeValue(w, kAXMinimizedAttribute as CFString, kCFBooleanFalse)
+        let axApp = AXUIElementCreateApplication(app.processIdentifier)
+        AXUIElementSetMessagingTimeout(axApp, 0.3)
+        var winsRef: CFTypeRef?
+        let wins: [AXUIElement]
+        if AXUIElementCopyAttributeValue(axApp, kAXWindowsAttribute as CFString, &winsRef) == .success,
+           let fetched = winsRef as? [AXUIElement] {
+            wins = fetched
+        } else {
+            wins = []
+        }
+
+        let candidates = wins.enumerated().map { index, element in
+            AXWindowCandidate(
+                index: index,
+                windowID: windowID(of: element),
+                title: axString(element, kAXTitleAttribute) ?? ""
+            )
+        }
+        if let exact = candidates.first(where: { $0.windowID == target.windowID }) {
+            focusAXWindow(wins[exact.index])
+            return
+        }
+
+        let tabs = target.title.isEmpty ? [] : tabButtons(pid: app.processIdentifier)
+        switch planActivation(target: target, axWindows: candidates, tabButtonTitles: tabs.map(\.title)) {
+        case .raiseAXWindow(let index):
+            focusAXWindow(wins[index])
+        case .pressTabs(let indices, let fallbackAXIndex):
+            let gen = pressGeneration.withLock { $0 &+= 1; return $0 }
+            let elements = indices.map { tabs[$0].element }
+            pressTabs(elements, target: target, pid: app.processIdentifier, generation: gen,
+                      hasWindowIDAPI: PrivateAXWindow.available) {
+                if let fallbackAXIndex {
+                    focusAXWindow(wins[fallbackAXIndex])
+                } else {
+                    SkyLightFocus.focus(pid: app.processIdentifier, windowID: target.windowID)
+                }
             }
-            AXUIElementPerformAction(w, kAXRaiseAction as CFString)
-            AXUIElementSetAttributeValue(w, kAXMainAttribute as CFString, kCFBooleanTrue)
-            AXUIElementSetAttributeValue(w, kAXFocusedAttribute as CFString, kCFBooleanTrue)
-            return
+        case .skyLight:
+            SkyLightFocus.focus(pid: app.processIdentifier, windowID: target.windowID)
         }
-        let candidates = tabButtons(pid: app.processIdentifier)
-            .filter { !target.title.isEmpty && $0.title == target.title }
-            .map(\.element)
-        if !candidates.isEmpty {
-            pressTabs(candidates, target: target, pid: app.processIdentifier)
-            return
-        }
-        SkyLightFocus.focus(pid: app.processIdentifier, windowID: target.windowID)
     }
 
-    /// 逐个按同名标签，150ms 后核对焦点窗口 ID；全部不中则停在最后一个（标题一致已是最优解）。
-    private static func pressTabs(_ tabs: [AXUIElement], target: WindowInfo, pid: pid_t) {
-        guard let first = tabs.first else { return }
-        AXUIElementPerformAction(first, kAXPressAction as CFString)
-        guard tabs.count > 1 else { return }
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) {
-            if focusedWindowID(pid: pid) == target.windowID { return }
-            pressTabs(Array(tabs.dropFirst()), target: target, pid: pid)
+    private static func focusAXWindow(_ window: AXUIElement) {
+        var minimized: CFTypeRef?
+        if AXUIElementCopyAttributeValue(window, kAXMinimizedAttribute as CFString, &minimized) == .success,
+           (minimized as? Bool) == true {
+            AXUIElementSetAttributeValue(window, kAXMinimizedAttribute as CFString, kCFBooleanFalse)
         }
+        AXUIElementPerformAction(window, kAXRaiseAction as CFString)
+        AXUIElementSetAttributeValue(window, kAXMainAttribute as CFString, kCFBooleanTrue)
+        AXUIElementSetAttributeValue(window, kAXFocusedAttribute as CFString, kCFBooleanTrue)
+    }
+
+    /// 逐个按同名标签，150ms 后核对焦点窗口 ID；取消/命中即停，全部不中则回落 `onMiss`。
+    private static func pressTabs(_ tabs: [AXUIElement], target: WindowInfo, pid: pid_t,
+                                  generation: UInt64, hasWindowIDAPI: Bool,
+                                  onMiss: @escaping () -> Void) {
+        guard let first = tabs.first else {
+            onMiss()
+            return
+        }
+        AXUIElementPerformAction(first, kAXPressAction as CFString)
+        guard hasWindowIDAPI else { return }
+        let rest = Array(tabs.dropFirst())
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) {
+            guard pressGeneration.withLock({ $0 }) == generation else { return }
+            if focusedWindowID(pid: pid) == target.windowID { return }
+            if rest.isEmpty {
+                onMiss()
+            } else {
+                pressTabs(rest, target: target, pid: pid, generation: generation,
+                          hasWindowIDAPI: hasWindowIDAPI, onMiss: onMiss)
+            }
+        }
+    }
+}
+
+/// 私有 AX 符号动态解析：AX 窗口元素 → CGWindowID。符号缺失时返回 nil，走标题/标签降级路径。
+enum PrivateAXWindow {
+    typealias GetWindowFn = @convention(c) (AXUIElement, UnsafeMutablePointer<CGWindowID>) -> AXError
+
+    static func loadSymbol(
+        open: (String) -> UnsafeMutableRawPointer? = { dlopen($0, RTLD_LAZY) },
+        symbol: (UnsafeMutableRawPointer, String) -> UnsafeMutableRawPointer? = { dlsym($0, $1) }
+    ) -> GetWindowFn? {
+        guard let handle = open("/System/Library/Frameworks/ApplicationServices.framework/ApplicationServices"),
+              let sym = symbol(handle, "_AXUIElementGetWindow") else { return nil }
+        return unsafeBitCast(sym, to: GetWindowFn.self)
+    }
+
+    private static let defaultResolver: GetWindowFn? = loadSymbol()
+    static var available: Bool { defaultResolver != nil }
+
+    static func windowID(of element: AXUIElement, resolver: GetWindowFn? = defaultResolver) -> CGWindowID? {
+        guard let resolver else { return nil }
+        var wid: CGWindowID = 0
+        return resolver(element, &wid) == .success && wid != 0 ? wid : nil
     }
 }
 
 /// SkyLight 私有接口：按 CGWindowID 把窗口置前并设为 key（AltTab `Window.focus()` 同款字节序列）。
 /// 全部 dlsym 动态解析，符号缺失即静默不做——只作为 AX 完全不可见（其他 Space）时的兜底。
 enum SkyLightFocus {
-    private typealias GetPSN = @convention(c) (pid_t, UnsafeMutablePointer<ProcessSerialNumber>) -> OSStatus
-    private typealias SetFront = @convention(c) (UnsafePointer<ProcessSerialNumber>, UInt32, UInt32) -> CGError
-    private typealias PostRecord = @convention(c) (UnsafePointer<ProcessSerialNumber>, UnsafePointer<UInt8>) -> CGError
+    typealias GetPSN = @convention(c) (pid_t, UnsafeMutablePointer<ProcessSerialNumber>) -> OSStatus
+    typealias SetFront = @convention(c) (UnsafePointer<ProcessSerialNumber>, UInt32, UInt32) -> CGError
+    typealias PostRecord = @convention(c) (UnsafePointer<ProcessSerialNumber>, UnsafePointer<UInt8>) -> CGError
 
-    private static let symbols: (GetPSN, SetFront, PostRecord)? = {
-        guard let sky = dlopen("/System/Library/PrivateFrameworks/SkyLight.framework/SkyLight", RTLD_NOW),
-              let app = dlopen("/System/Library/Frameworks/ApplicationServices.framework/ApplicationServices", RTLD_NOW),
-              let g = dlsym(app, "GetProcessForPID"),
-              let f = dlsym(sky, "_SLPSSetFrontProcessWithOptions"),
-              let p = dlsym(sky, "SLPSPostEventRecordTo") else { return nil }
-        return (unsafeBitCast(g, to: GetPSN.self), unsafeBitCast(f, to: SetFront.self),
-                unsafeBitCast(p, to: PostRecord.self))
-    }()
+    struct Symbols {
+        let getPSN: GetPSN
+        let setFront: SetFront
+        let post: PostRecord
+    }
 
-    static var available: Bool { symbols != nil }
+    static func loadSymbols(
+        open: (String) -> UnsafeMutableRawPointer? = { dlopen($0, RTLD_LAZY) },
+        symbol: (UnsafeMutableRawPointer, String) -> UnsafeMutableRawPointer? = { dlsym($0, $1) }
+    ) -> Symbols? {
+        guard let sky = open("/System/Library/PrivateFrameworks/SkyLight.framework/SkyLight"),
+              let app = open("/System/Library/Frameworks/ApplicationServices.framework/ApplicationServices"),
+              let g = symbol(app, "GetProcessForPID"),
+              let f = symbol(sky, "_SLPSSetFrontProcessWithOptions"),
+              let p = symbol(sky, "SLPSPostEventRecordTo") else { return nil }
+        return Symbols(
+            getPSN: unsafeBitCast(g, to: GetPSN.self),
+            setFront: unsafeBitCast(f, to: SetFront.self),
+            post: unsafeBitCast(p, to: PostRecord.self)
+        )
+    }
 
-    static func focus(pid: pid_t, windowID: CGWindowID) {
-        guard let (getPSN, setFront, post) = symbols else { return }
+    private static let defaultSymbols: Symbols? = loadSymbols()
+    static var available: Bool { defaultSymbols != nil }
+
+    @discardableResult
+    static func focus(pid: pid_t, windowID: CGWindowID, symbols: Symbols? = defaultSymbols) -> Bool {
+        guard let symbols else { return false }
         var psn = ProcessSerialNumber()
-        guard getPSN(pid, &psn) == noErr else { return }
-        _ = setFront(&psn, windowID, 0x200)   // kCPSUserGenerated
+        guard symbols.getPSN(pid, &psn) == noErr else { return false }
+        _ = symbols.setFront(&psn, windowID, 0x200)   // kCPSUserGenerated
         var bytes = [UInt8](repeating: 0, count: 0xf8)
         bytes[0x04] = 0xF8
         bytes[0x3a] = 0x10
@@ -393,13 +532,9 @@ enum SkyLightFocus {
         withUnsafeBytes(of: &wid) { for (i, b) in $0.enumerated() { bytes[0x3c + i] = b } }
         for i in 0x20..<0x30 { bytes[i] = 0xFF }
         bytes[0x08] = 0x01
-        _ = post(&psn, bytes)
+        _ = symbols.post(&psn, bytes)
         bytes[0x08] = 0x02
-        _ = post(&psn, bytes)
+        _ = symbols.post(&psn, bytes)
+        return true
     }
 }
-
-/// 私有 AX 符号：AX 窗口元素 → CGWindowID（AltTab / yabai 长期依赖，macOS 26 仍在）。
-@_silgen_name("_AXUIElementGetWindow")
-@discardableResult
-func _AXUIElementGetWindow(_ element: AXUIElement, _ identifier: UnsafeMutablePointer<CGWindowID>) -> AXError

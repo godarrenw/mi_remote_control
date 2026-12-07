@@ -257,6 +257,7 @@ final class OverlayCenter {
         overlayIdleTimer = nil
         stopRepeat()
         cancelConfirm(refresh: false)
+        thumbnails.cancel()
         // 消失过渡：SwiftUI 侧 kind→nil 驱动缩放淡出，动画结束后仅 orderOut（面板常驻不销毁）
         withAnimation(Motion.overlay) { uiState.kind = nil }
         let closing = panel
@@ -499,8 +500,9 @@ final class OverlayCenter {
     }
 
     private func reloadPickerEntries() {
-        services?.keyMapper?.windowMRU.pruneTo(
-            existing: Set(WindowSwitcher.allWindows().map(\.windowID)))
+        let existing = Set(WindowSwitcher.allWindows().map(\.windowID))
+        services?.keyMapper?.windowMRU.pruneTo(existing: existing)
+        thumbnails.prune(keeping: existing)
         let picked = WindowSwitcher.pickerEntries(currentAppOnly: pickerCurrentAppOnly,
                                                   frontPid: frontApp?.processIdentifier)
         pickerEntries = picked.entries

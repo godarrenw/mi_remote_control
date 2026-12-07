@@ -1,23 +1,25 @@
 import AppKit
 import ApplicationServices
+import os
 
 /// 窗口级 MRU 栈（最新在前，[0]=当前聚焦窗口）。
 ///
 /// 数据来源三路：① `NSWorkspace.didActivateApplication` 时取该 App 的 AX 聚焦窗口；
 /// ② 每个普通 App 挂一个 `AXObserver`，监听 `kAXFocusedWindowChanged` / `kAXMainWindowChanged`
 /// （App 内切窗口、点标签页等不产生 App 激活通知的场景）；③ 选择器/切换动作命中后显式 `touch`。
-/// 全部在主线程维护（NSWorkspace 通知与 AXObserver 回调都投递到主 run loop），
-/// `WindowSwitcher.mruProvider` 读快照。
+/// 观察者维护在主线程，栈状态由 `OSAllocatedUnfairLock` 保护，供任意线程安全读取 `WindowSwitcher.currentMRU()`。
 ///
 /// AltTab 的 MRU 也是这一套；`CGWindowList` 的 z 序对其他 Space / 最小化窗口没有可靠次序，只做兜底。
 final class WindowMRU {
 
     static let capacity = 50
 
-    private(set) var stack: [CGWindowID] = []
+    private let stackLock = OSAllocatedUnfairLock<[CGWindowID]>(initialState: [])
     private var observers: [pid_t: AXObserver] = [:]
     private var tokens: [NSObjectProtocol] = []
     private let myPid = ProcessInfo.processInfo.processIdentifier
+
+    var stack: [CGWindowID] { stackLock.withLock { $0 } }
 
     // MARK: 纯逻辑（自测覆盖）
 
@@ -42,11 +44,11 @@ final class WindowMRU {
 
     // MARK: 运行时
 
-    func touch(_ id: CGWindowID) { stack = Self.push(stack, id) }
+    func touch(_ id: CGWindowID) { stackLock.withLock { $0 = Self.push($0, id) } }
 
-    func pruneTo(existing: Set<CGWindowID>) { stack = Self.prune(stack, existing: existing) }
+    func pruneTo(existing: Set<CGWindowID>) { stackLock.withLock { $0 = Self.prune($0, existing: existing) } }
 
-    func snapshot() -> [CGWindowID] { stack }
+    func snapshot() -> [CGWindowID] { stackLock.withLock { $0 } }
 
     /// 记录 App 当前聚焦窗口（App 激活时调用）。
     func noteFocusedWindow(of app: NSRunningApplication) {
@@ -79,10 +81,16 @@ final class WindowMRU {
     func stop() {
         tokens.forEach { NSWorkspace.shared.notificationCenter.removeObserver($0) }
         tokens.removeAll()
-        observers.keys.forEach(unobserve)
+        Array(observers.keys).forEach(unobserve)
     }
 
-    deinit { stop() }
+    deinit {
+        if Thread.isMainThread {
+            stop()
+        } else {
+            tokens.forEach { NSWorkspace.shared.notificationCenter.removeObserver($0) }
+        }
+    }
 
     private func observe(_ app: NSRunningApplication) {
         let pid = app.processIdentifier
