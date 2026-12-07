@@ -36,6 +36,7 @@ struct VoicePage: View {
     private static let defaultBridgeName = "BlackHole 2ch"
     private static let alternativeBridgeName = "MiRemoteV 2ch"
     @State private var availableBridgeNames: Set<String> = []
+    @State private var originalBridgeName: String?
 
     private var bridgeName: String {
         model.config.settings.voiceOutputDevice ?? Self.defaultBridgeName
@@ -45,6 +46,9 @@ struct VoicePage: View {
         var names = [Self.defaultBridgeName]
         if availableBridgeNames.contains(Self.alternativeBridgeName) {
             names.append(Self.alternativeBridgeName)
+        }
+        if let originalBridgeName, !names.contains(originalBridgeName) {
+            names.append(originalBridgeName)
         }
         if !names.contains(bridgeName) { names.append(bridgeName) }
         return names
@@ -74,7 +78,7 @@ struct VoicePage: View {
                             subtitle: "按住语音键说话，音频经蓝牙传回并解码为 16kHz PCM")
                     RowDivider()
                     modeRow(.macMic, title: "Mac 内置麦克风",
-                            subtitle: "按键仅触发豆包语音输入，用 Mac 麦克风收音")
+                            subtitle: "遥控器触发听写。请在语音工具中选择 Mac 麦克风，或让工具跟随系统默认输入")
                     RowDivider()
                     modeRow(.off, title: "关闭",
                             subtitle: "语音键可另行映射为普通按键")
@@ -186,6 +190,7 @@ struct VoicePage: View {
         }
         .sheet(isPresented: $showAddApp) { AddRunningAppSheet() }
         .onAppear {
+            if originalBridgeName == nil { originalBridgeName = bridgeName }
             refreshLinkCheck()
             checkTimer = Timer.scheduledTimer(withTimeInterval: 1.0, repeats: true) { _ in
                 Task { @MainActor in refreshLinkCheck() }
