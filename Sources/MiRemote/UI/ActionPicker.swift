@@ -125,6 +125,7 @@ struct ShortcutRecorderSheet: View {
 @MainActor
 struct ActionPicker: View {
     var action: Action?
+    var isGesture = false
     var onChange: (Action?) -> Void
 
     @State private var showRecorder = false
@@ -147,8 +148,10 @@ struct ActionPicker: View {
                 .help("一键直达某个 App（比循环切换快得多）")
             Button("回到上一个 App") { onChange(.system("app_mru_back")) }
                 .help("按最近使用顺序切回刚才用的那个 App")
-            Button("语音输入") { onChange(.voice) }
-                .help("按住说话，经语音链路出字")
+            if !isGesture {
+                Button("语音输入") { onChange(.voice) }
+                    .help("按住说话，经语音链路出字")
+            }
             Menu("窗口与标签") {
                 Button("窗口循环（同应用）") { onChange(.windowCycle(scope: "app")) }
                     .help("在当前 App 的多个窗口间循环切换")
@@ -180,9 +183,11 @@ struct ActionPicker: View {
             .help("执行一条命令行（进阶）")
             Button("宏（输入一段文本）…") { showMacro = true }
                 .help("按一下键输入整段文字，可选结尾自动回车；多步复杂宏可在配置文件中编写")
-            Menu("按住进入功能模式") {
-                ForEach(1...3, id: \.self) { n in
-                    Button(modeDisplayName(n)) { onChange(.layerMomentary(n)) }
+            if !isGesture {
+                Menu("按住进入功能模式") {
+                    ForEach(1...3, id: \.self) { n in
+                        Button(modeDisplayName(n)) { onChange(.layerMomentary(n)) }
+                    }
                 }
             }
             Menu("开关功能模式") {

@@ -181,7 +181,7 @@ struct MappingPage: View {
                                       ["arrow.up", "arrow.down", "arrow.left", "arrow.right"])), id: \.0) { dir, sym in
                         if dir != "up" { RowDivider() }
                         SettingsRow(icon: sym, iconColor: .teal, title: gestureTitle(dir)) {
-                            ActionPicker(action: binding.gesture?[dir]) { new in
+                            ActionPicker(action: binding.gesture?[dir], isGesture: true) { new in
                                 model.updateBinding(for: key) { b in
                                     var g = b.gesture ?? [:]
                                     if let new { g[dir] = new } else { g.removeValue(forKey: dir) }
