@@ -130,6 +130,16 @@ final class JevCommandPanelController {
             engine?.setOverlayCapture { [weak self] event, isCurrent in
                 DispatchQueue.main.async {
                     guard let self, isCurrent(), self.panel?.isVisible == true else { return }
+                    if event.key == .voice {
+                        if event.isDown {
+                            // 误开意图识别面板后按麦克风键：立即关闭面板、恢复原窗口焦点并触发常规语音听写
+                            self.close(restorePreviousApp: true)
+                            DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) {
+                                VoiceTrigger.begin()
+                            }
+                        }
+                        return
+                    }
                     if !event.isDown {
                         // 长按电源键松开时：立刻结束收音并自动提交执行（无需再按 Enter）
                         if event.key == .power && self.autoVoiceActive && self.model.phase == .idle {

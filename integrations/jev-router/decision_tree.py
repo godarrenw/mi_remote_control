@@ -654,7 +654,7 @@ def _probe_orca_target(
                 "label": c["label"],
                 "status": c.get("status_label", ""),
                 "updated": c.get("updated_label", ""),
-                "detail": c.get("description") or c.get("summary", ""),
+                "detail": (c.get("description") or c.get("summary", ""))[:320],
             }
             for c in candidates
         ],
@@ -1181,7 +1181,7 @@ def route_query(
         if fast is not None:
             return fast
 
-    unified_candidates = _gather_all_orca_candidates(state, cards, query, limit=max(candidate_limit, 25))
+    unified_candidates = _gather_all_orca_candidates(state, cards, query, limit=min(max(candidate_limit, 18), 20))
     glossary = build_active_glossary(state, cards)
     valid_ids = {c["id"] for c in unified_candidates}
     few_shots = retrieve_few_shot_examples(query, valid_ids=valid_ids, limit=5)
@@ -1301,7 +1301,7 @@ def route_query(
         )
 
     pruned_ids = {c["id"] for c in pruned}
-    if probe2_res.get("chosen_id") in pruned_ids:
+    if probe2_res.get("chosen_id") in pruned_ids or (probe2_res.get("chosen_id") in valid_ids and float(probe2_res.get("confidence", 0.0)) >= 0.35):
         target_res = probe2_res
     else:
         try:
@@ -1330,7 +1330,12 @@ def route_query(
 
     top_act = int(ranked[0].get("lastActivityAt") or 0) if ranked else 0
     top_is_today = top_act > 0 and (int(time.time() * 1000) - top_act) <= 86_400_000
-    if confidence < threshold and not (confidence >= 0.45 and top_is_today):
+    top_prob = float(probs.get(ranked[0]["id"], 0.0)) if ranked else 0.0
+    second_prob = float(probs.get(ranked[1]["id"], 0.0)) if len(ranked) > 1 else 0.0
+    fast_execute_today = top_is_today and (
+        confidence >= 0.35 or (top_prob >= 0.30 and top_prob >= 2.0 * max(second_prob, 0.01))
+    )
+    if confidence < threshold and not fast_execute_today:
         return {
             "action": "disambiguate",
             "tier": 3,

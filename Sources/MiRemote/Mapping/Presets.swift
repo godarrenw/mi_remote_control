@@ -285,12 +285,14 @@ enum Presets {
         id: "ai_orca",
         displayName: "Orca",
         note: """
-        左右切标签，上下选择，OK=确认、长按=Ctrl+C，返回=Esc；\
+        左右切标签，上下选择，音量±=上下翻页（PageUp/PageDown），OK=确认、长按=Ctrl+C，返回=Esc；\
         层1/控制模式内：菜单=⌘K 全局搜索、返回=⌘B 侧栏、OK=⌘⌥A 浮动终端、\
         左右=⌘⌥←/→ Worktree 历史、上下=F7/⇧F7 下一个/上一个变更、Home=聚焦输入框。
         """,
         bundleID: "com.stablyai.orca",
         bindings: [
+            "volUp": KeyBinding(tap: ks("page_up")),
+            "volDown": KeyBinding(tap: ks("page_down")),
             "left": KeyBinding(tap: .tabJump(dir: -1, index: nil),
                                layers: ["1": ks("left_arrow", ["left_cmd", "left_option"]),
                                         "2": ks("left_arrow", ["left_cmd", "left_option"])]),

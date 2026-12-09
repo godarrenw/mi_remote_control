@@ -198,6 +198,11 @@ func migrateConfigIfNeeded(_ input: MappingConfig) -> MappingConfig {
         Presets.apply(Presets.orca, to: &cfg)
         cfg.version = 9
     }
+    if cfg.version < 10 {
+        // v10：Orca 内音量上下键默认改为 PageUp / PageDown 翻页（不覆盖用户已有自定义）。
+        Presets.apply(Presets.orca, to: &cfg)
+        cfg.version = 10
+    }
     return cfg
 }
 

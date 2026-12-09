@@ -262,7 +262,7 @@ struct VoiceTriggerRule: Codable, Equatable {
 }
 
 struct MappingConfig: Codable {
-    static let currentVersion = 9   // v9 = 电源键升级为 JEV/Inbox Hub，鼠标模式迁入层2，新增 Orca 预设
+    static let currentVersion = 10  // v10 = Orca 音量键默认改为上下翻页（PageUp/PageDown）
     struct Settings: Codable {
         var holdMs: Int = 350
         /// 双击判定窗口。默认配置存在双击绑定（如 Zoom 预设 TV 双击=摄像头），故必须 >0；

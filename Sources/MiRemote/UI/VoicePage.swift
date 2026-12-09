@@ -18,6 +18,12 @@ struct VoicePage: View {
     @State private var imeIsDoubao = false
     @State private var remoteSeen = false
     @State private var checkTimer: Timer?
+    // JEV 意图路由模型配置（写入 ~/Library/Application Support/MiRemote/jev_config.json）
+    @State private var jevProvider = "magpie"
+    @State private var jevApiKey = ""
+    @State private var jevModel = ""
+    @State private var jevBaseURL = ""
+    @State private var jevSavedNotice = false
 
     private let triggerKeys: [(String, String)] = [
         ("right_option", "右 Option ⌥（推荐）"), ("left_option", "左 Option ⌥"),
@@ -185,6 +191,8 @@ struct VoicePage: View {
                     }
                     .padding(Spacing.cardPadding)
                 }
+
+                jevRouterGroup
             }
             .padding(Spacing.page)
             .frame(maxWidth: 660, alignment: .leading)
@@ -192,6 +200,7 @@ struct VoicePage: View {
         }
         .sheet(isPresented: $showAddApp) { AddRunningAppSheet() }
         .onAppear {
+            loadJevConfig()
             refreshLinkCheck()
             checkTimer = Timer.scheduledTimer(withTimeInterval: 1.0, repeats: true) { _ in
                 Task { @MainActor in refreshLinkCheck() }
@@ -264,6 +273,97 @@ struct VoicePage: View {
         }
         .padding(.horizontal, Spacing.rowH)
         .padding(.vertical, Spacing.rowV)
+    }
+
+    // MARK: JEV 意图路由模型配置（Gemini / GPT / OpenRouter / Magpie 本地）
+
+    private static var jevConfigURL: URL {
+        let support = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
+            ?? URL(fileURLWithPath: NSHomeDirectory()).appendingPathComponent("Library/Application Support")
+        return support.appendingPathComponent("MiRemote/jev_config.json", isDirectory: false)
+    }
+
+    private var jevModelPlaceholder: String {
+        switch jevProvider {
+        case "gemini": return "gemini-2.5-flash"
+        case "openai": return "gpt-4o-mini"
+        case "openrouter": return "google/gemini-2.5-flash"
+        default: return "deepseek/deepseek-flash（本地 Magpie）"
+        }
+    }
+
+    private var jevRouterGroup: some View {
+        SettingsGroup(title: "JEV 意图路由模型（语音切窗）") {
+            VStack(alignment: .leading, spacing: 10) {
+                HStack {
+                    Text("模型提供方").font(.body)
+                    Spacer()
+                    Picker("", selection: $jevProvider) {
+                        Text("本地 Magpie（默认）").tag("magpie")
+                        Text("Google Gemini API").tag("gemini")
+                        Text("OpenAI GPT API").tag("openai")
+                        Text("OpenRouter").tag("openrouter")
+                    }
+                    .labelsHidden()
+                    .frame(width: 210)
+                }
+                if jevProvider != "magpie" {
+                    RowDivider()
+                    HStack {
+                        Text("API Key").font(.body).frame(width: 90, alignment: .leading)
+                        SecureField("输入 \(jevProvider.uppercased()) API Key", text: $jevApiKey)
+                            .textFieldStyle(.roundedBorder)
+                    }
+                    HStack {
+                        Text("模型名称").font(.body).frame(width: 90, alignment: .leading)
+                        TextField(jevModelPlaceholder, text: $jevModel)
+                            .textFieldStyle(.roundedBorder)
+                    }
+                    HStack {
+                        Text("Base URL").font(.body).frame(width: 90, alignment: .leading)
+                        TextField("留空使用官方默认地址", text: $jevBaseURL)
+                            .textFieldStyle(.roundedBorder)
+                    }
+                }
+                HStack {
+                    Text("保存后对下次语音指令立即生效（无需重启）")
+                        .font(.footnote).foregroundStyle(.secondary)
+                    Spacer()
+                    if jevSavedNotice {
+                        Text("已保存").font(.caption).foregroundStyle(.green)
+                    }
+                    Button("保存模型配置") { saveJevConfig() }
+                        .buttonStyle(.borderedProminent)
+                        .controlSize(.small)
+                }
+            }
+            .padding(Spacing.cardPadding)
+        }
+    }
+
+    private func loadJevConfig() {
+        guard let data = try? Data(contentsOf: Self.jevConfigURL),
+              let dict = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] else { return }
+        jevProvider = (dict["provider"] as? String) ?? "magpie"
+        jevApiKey = (dict["api_key"] as? String) ?? ""
+        jevModel = (dict["model"] as? String) ?? ""
+        jevBaseURL = (dict["base_url"] as? String) ?? ""
+    }
+
+    private func saveJevConfig() {
+        let payload: [String: String] = [
+            "provider": jevProvider,
+            "api_key": jevApiKey.trimmingCharacters(in: .whitespacesAndNewlines),
+            "model": jevModel.trimmingCharacters(in: .whitespacesAndNewlines),
+            "base_url": jevBaseURL.trimmingCharacters(in: .whitespacesAndNewlines),
+        ]
+        try? FileManager.default.createDirectory(at: Self.jevConfigURL.deletingLastPathComponent(),
+                                                 withIntermediateDirectories: true)
+        if let data = try? JSONSerialization.data(withJSONObject: payload, options: [.prettyPrinted, .sortedKeys]) {
+            try? data.write(to: Self.jevConfigURL, options: .atomic)
+            jevSavedNotice = true
+            DispatchQueue.main.asyncAfter(deadline: .now() + 2.0) { jevSavedNotice = false }
+        }
     }
 
     private var doubaoGuideGroup: some View {
