@@ -1020,14 +1020,35 @@ final class AppServices {
     }
 
     private func nextOrcaFallbackTarget(currentID: String? = nil) -> (isTerminal: Bool, id: String, label: String)? {
-        let activeID = currentID ?? currentOrcaWorktree().id
-        guard let listRoot = runOrcaJSON(["worktree", "list", "--limit", "100", "--json"]),
-              let result = listRoot["result"] as? [String: Any],
+        // 并行拉取 current / worktree list / terminal list，减少电源键切窗延迟
+        var activeID = currentID
+        var listRoot: [String: Any]?
+        var termRoot: [String: Any]?
+        let group = DispatchGroup()
+        if activeID == nil {
+            group.enter()
+            DispatchQueue.global(qos: .userInitiated).async {
+                activeID = self.currentOrcaWorktree().id
+                group.leave()
+            }
+        }
+        group.enter()
+        DispatchQueue.global(qos: .userInitiated).async {
+            listRoot = self.runOrcaJSON(["worktree", "list", "--limit", "100", "--json"])
+            group.leave()
+        }
+        group.enter()
+        DispatchQueue.global(qos: .userInitiated).async {
+            termRoot = self.runOrcaJSON(["terminal", "list", "--include-visual-layouts", "--limit", "100", "--json"])
+            group.leave()
+        }
+        group.wait()
+
+        guard let result = listRoot?["result"] as? [String: Any],
               let worktrees = result["worktrees"] as? [[String: Any]] else {
             return nil
         }
 
-        let termRoot = runOrcaJSON(["terminal", "list", "--include-visual-layouts", "--limit", "100", "--json"])
         let tRes = termRoot?["result"] as? [String: Any]
         let terms = tRes?["terminals"] as? [[String: Any]] ?? []
         let layouts = tRes?["visualLayouts"] as? [[String: Any]] ?? []
@@ -1094,7 +1115,10 @@ final class AppServices {
             let status = (wt["workspaceStatus"] as? String ?? "").lowercased()
             let isUrgent = unread || status == "waiting" || status == "blocked" || status == "needs-input"
             let lastOut = (t["lastOutputAt"] as? NSNumber)?.int64Value ?? 0
-            let isRecent = lastOut > 0 && (nowMs - lastOut) <= recentWindowMs
+            let wtLastAct = (wt["lastActivityAt"] as? NSNumber)?.int64Value ?? 0
+            // 部分刚打开或无新输出的标签页 lastOutputAt 为空，回退参考所属工作区 24h 活跃时间
+            let effectiveAt = lastOut > 0 ? lastOut : wtLastAct
+            let isRecent = effectiveAt > 0 && (nowMs - effectiveAt) <= recentWindowMs
             guard isUrgent || isRecent else { continue }
 
             coveredWorktrees.insert(wid)
@@ -1103,7 +1127,7 @@ final class AppServices {
                 ?? wid
             let rawTitle = (t["title"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
             let label = tabTitle != rawTitle ? tabTitle : "\(wtName) · \(tabTitle)"
-            items.append(Candidate(isTerminal: true, id: handle, label: label, urgent: isUrgent, lastAt: lastOut))
+            items.append(Candidate(isTerminal: true, id: handle, label: label, urgent: isUrgent, lastAt: effectiveAt))
         }
 
         // 补充没有终端但亮小铃铛/等待输入的工作区（如原生对话窗口）
