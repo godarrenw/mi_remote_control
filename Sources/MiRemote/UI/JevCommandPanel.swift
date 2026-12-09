@@ -66,6 +66,7 @@ final class JevCommandPanelController {
     private var previousApp: NSRunningApplication?
     private var requestGeneration: UInt64 = 0
     weak var engine: MappingEngine?
+    var resolveTriggerContext: (() -> VoiceTriggerContext)?
 
     private static let directSession: URLSession = {
         let cfg = URLSessionConfiguration.ephemeral
@@ -124,7 +125,7 @@ final class JevCommandPanelController {
                 guard let self, self.panel?.isVisible == true else { return }
                 self.model.focusToken &+= 1
                 self.autoVoiceActive = true
-                VoiceTrigger.begin()
+                self.beginVoiceTrigger()
                 self.model.stageText = "正在收音…松开电源键自动执行，按其他键取消"
             }
             engine?.setOverlayCapture { [weak self] event, isCurrent in
@@ -134,8 +135,8 @@ final class JevCommandPanelController {
                         if event.isDown {
                             // 误开意图识别面板后按麦克风键：立即关闭面板、恢复原窗口焦点并触发常规语音听写
                             self.close(restorePreviousApp: true)
-                            DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) {
-                                VoiceTrigger.begin()
+                            DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) { [weak self] in
+                                self?.beginVoiceTrigger()
                             }
                         }
                         return
@@ -159,7 +160,7 @@ final class JevCommandPanelController {
         requestGeneration &+= 1
         if autoVoiceActive {
             autoVoiceActive = false
-            VoiceTrigger.end()
+            VoiceTrigger.end(keepTapOpen: false)
         }
         engine?.setOverlayCapture(nil)
         if let monitor = keyMonitor {
@@ -244,10 +245,21 @@ final class JevCommandPanelController {
         }
     }
 
+    private func beginVoiceTrigger() {
+        let resolver = resolveTriggerContext
+        let fallbackPID = NSWorkspace.shared.frontmostApplication?.processIdentifier
+        let context = resolver?() ?? VoiceTriggerContext(processID: fallbackPID, config: VoiceTriggerConfig())
+        let request = VoiceTriggerRequest(
+            context: context,
+            currentProcess: { resolver?().processID ?? fallbackPID }
+        )
+        VoiceTrigger.begin(request)
+    }
+
     private func submitCurrent(confirm: Bool) {
         if autoVoiceActive {
             autoVoiceActive = false
-            VoiceTrigger.end()
+            VoiceTrigger.end(keepTapOpen: false)
         }
         dismissWork?.cancel()
         model.stageText = "正在等待语音上屏…"
