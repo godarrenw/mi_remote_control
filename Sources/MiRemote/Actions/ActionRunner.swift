@@ -97,6 +97,12 @@ final class ActionRunner: ActionRunning, @unchecked Sendable {
     /// 服务接线期设置、主线程执行；未接线（如 --run-action 单发）仅记日志。
     nonisolated(unsafe) static var onAppMRUBack: (() -> Void)?
 
+    /// JEV / Inbox "next pending" 出口：由 AppServices 接线到 eventListener.nextPending()。
+    nonisolated(unsafe) static var onJevNextPending: (() -> Void)?
+
+    /// JEV 语音指令 / 消歧入口：由 AppServices 接线（或调用 jev-router）。
+    nonisolated(unsafe) static var onJevVoiceCommand: (() -> Void)?
+
     // MARK: - ActionRunning
     func run(_ action: Action) {
         switch action {
@@ -128,6 +134,18 @@ final class ActionRunner: ActionRunning, @unchecked Sendable {
         case .voice, .layerMomentary, .layerToggle, .none:
             // 这些由 MappingEngine / ATVV 侧处理，ActionRunner 忽略。
             log("ignore action handled elsewhere: \(action)")
+        case .jevNextPending:
+            if let hook = Self.onJevNextPending {
+                DispatchQueue.global(qos: .userInitiated).async { hook() }
+            } else {
+                log("jev_next_pending 需要服务运行中")
+            }
+        case .jevVoiceCommand:
+            if let hook = Self.onJevVoiceCommand {
+                DispatchQueue.global(qos: .userInitiated).async { hook() }
+            } else {
+                log("jev_voice_command 需要服务运行中")
+            }
         }
     }
 

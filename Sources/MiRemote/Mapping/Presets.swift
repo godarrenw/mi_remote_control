@@ -280,7 +280,44 @@ enum Presets {
         .action(ks("return")),
     ])
 
-    static let workPresets: [Preset] = [ghosttyAI, codexDesktop, chatGPT, chrome, safari, claudeDesktop, weChat]
+    /// Orca（AI 编程工作区，com.stablyai.orca）
+    static let orca = Preset(
+        id: "ai_orca",
+        displayName: "Orca",
+        note: """
+        左右切标签，上下选择，音量±=上下翻页（PageUp/PageDown），OK=确认、长按=Ctrl+C，返回=Esc；\
+        层1/控制模式内：菜单=⌘K 全局搜索、返回=⌘B 侧栏、OK=⌘⌥A 浮动终端、\
+        左右=⌘⌥←/→ Worktree 历史、上下=F7/⇧F7 下一个/上一个变更、Home=聚焦输入框。
+        """,
+        bundleID: "com.stablyai.orca",
+        bindings: [
+            "volUp": KeyBinding(tap: ks("page_up")),
+            "volDown": KeyBinding(tap: ks("page_down")),
+            "left": KeyBinding(tap: .tabJump(dir: -1, index: nil),
+                               layers: ["1": ks("left_arrow", ["left_cmd", "left_option"]),
+                                        "2": ks("left_arrow", ["left_cmd", "left_option"])]),
+            "right": KeyBinding(tap: .tabJump(dir: 1, index: nil),
+                                layers: ["1": ks("right_arrow", ["left_cmd", "left_option"]),
+                                         "2": ks("right_arrow", ["left_cmd", "left_option"])]),
+            "up": KeyBinding(tap: ks("up_arrow"),
+                             layers: ["1": ks("f7", ["left_shift"]),
+                                      "2": ks("f7", ["left_shift"])]),
+            "down": KeyBinding(tap: ks("down_arrow"),
+                               layers: ["1": ks("f7"),
+                                        "2": ks("f7")]),
+            "ok": KeyBinding(tap: ks("return"), hold: ks("c", ["left_ctrl"]),
+                             layers: ["1": ks("a", ["left_cmd", "left_option"]),
+                                      "2": ks("a", ["left_cmd", "left_option"])]),
+            "back": KeyBinding(tap: ks("escape"),
+                               layers: ["1": ks("b", ["left_cmd"]),
+                                        "2": ks("b", ["left_cmd"])]),
+            "menu": KeyBinding(layers: ["1": ks("k", ["left_cmd"]),
+                                        "2": ks("k", ["left_cmd"])]),
+            "home": KeyBinding(layers: ["2": .focusInput]),
+        ]
+    )
+
+    static let workPresets: [Preset] = [ghosttyAI, orca, codexDesktop, chatGPT, chrome, safari, claudeDesktop, weChat]
 
     // MARK: - 4) 媒体 + 演示 per-app 预设
     //

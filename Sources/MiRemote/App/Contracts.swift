@@ -123,6 +123,9 @@ enum Action: Codable, Equatable {
     // M5 v2 心智模型：打开一个 GUI 浮层（window_picker / system_menu / tutorial）。
     // CLI 模式无 GUI，执行时仅记日志。名字用 String 保持向前兼容（新增浮层不改契约）。
     case overlay(String)
+    // JEV / Inbox Hub：跳转下一待审 Agent 会话 / 唤起 JEV 语音指令
+    case jevNextPending
+    case jevVoiceCommand
     case none
 
     var canRunAsOKGesture: Bool {
@@ -159,6 +162,8 @@ enum Action: Codable, Equatable {
                 repeatMs: try c.decodeIfPresent(Int.self, forKey: .repeatMs) ?? MouseScroll.defaultIntervalMs))
         case "macro":        self = .macro(steps: try c.decodeIfPresent([MacroStep].self, forKey: .steps) ?? [])
         case "overlay":      self = .overlay(try c.decode(String.self, forKey: .value))
+        case "jev_next_pending":  self = .jevNextPending
+        case "jev_voice_command": self = .jevVoiceCommand
         case "none":         self = .none
         case let other:
             // 严格解码：未知 type 抛错而非静默降级为 .none，拼写错误在加载配置时即暴露
@@ -191,6 +196,8 @@ enum Action: Codable, Equatable {
             try c.encode(scroll.repeatMs, forKey: .repeatMs)
         case .macro(let steps): try c.encode("macro", forKey: .type); try c.encode(steps, forKey: .steps)
         case .overlay(let v):   try c.encode("overlay", forKey: .type); try c.encode(v, forKey: .value)
+        case .jevNextPending:   try c.encode("jev_next_pending", forKey: .type)
+        case .jevVoiceCommand:  try c.encode("jev_voice_command", forKey: .type)
         case .none:             try c.encode("none", forKey: .type)
         }
     }
@@ -255,7 +262,7 @@ struct VoiceTriggerRule: Codable, Equatable {
 }
 
 struct MappingConfig: Codable {
-    static let currentVersion = 8   // v8 = 飞书聊天/会议合并，TV 键归还控制模式
+    static let currentVersion = 10  // v10 = Orca 音量键默认改为上下翻页（PageUp/PageDown）
     struct Settings: Codable {
         var holdMs: Int = 350
         /// 双击判定窗口。默认配置存在双击绑定（如 Zoom 预设 TV 双击=摄像头），故必须 >0；

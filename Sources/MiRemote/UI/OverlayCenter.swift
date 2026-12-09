@@ -122,6 +122,7 @@ final class OverlayUIState: ObservableObject {
     @Published var pickerEntries: [WindowSwitcher.PickerEntry] = []
     @Published var pickerIndex = 0
     @Published var pickerCurrentAppOnly = false
+    @Published var pickerThumbnails: [CGWindowID: NSImage] = [:]
     @Published var frontAppName: String?
     @Published var menuIndex = 0
     @Published var menuConfirming = false
@@ -134,6 +135,48 @@ enum WindowPickerFlow {
     /// true=当前 App，false=全局，nil=关闭。
     static func nextAfterMenu(currentAppOnly: Bool) -> Bool? {
         currentAppOnly ? nil : true
+    }
+
+}
+
+/// 隔离管理选择器已发布缩略图与底层缓存之间的轮次同步，避免异步失败或旧轮次回调污染界面。
+@MainActor
+final class PickerThumbnailController {
+    private let cache: WindowThumbnailCache
+    private var generation = 0
+    private var active = false
+
+    init(cache: WindowThumbnailCache? = nil) {
+        self.cache = cache ?? WindowThumbnailCache()
+    }
+
+    func prune(keeping existing: Set<CGWindowID>) {
+        cache.prune(keeping: existing)
+    }
+
+    func deactivate() {
+        active = false
+        generation &+= 1
+        cache.cancel()
+    }
+
+    @discardableResult
+    func reload(ids: [CGWindowID], into state: OverlayUIState) -> Task<Void, Never>? {
+        active = true
+        generation &+= 1
+        let gen = generation
+        state.pickerThumbnails = cache.images(for: ids)
+        return cache.capture(
+            ids,
+            onImage: { [weak self, weak state] id, image in
+                guard let self, let state, self.active, self.generation == gen else { return }
+                state.pickerThumbnails[id] = image
+            },
+            onInvalidate: { [weak self, weak state] in
+                guard let self, let state, self.active, self.generation == gen else { return }
+                state.pickerThumbnails.removeAll()
+            }
+        )
     }
 }
 
@@ -163,6 +206,10 @@ final class OverlayCenter {
     private var pickerEntries: [WindowSwitcher.PickerEntry] = []
     private var pickerIndex = 0
     private var pickerCurrentAppOnly = false
+    private var pickerGeneration = 0
+    private var pickerFilterTask: Task<Void, Never>?
+    private var pickerUserNavigated = false
+    private let thumbnails = PickerThumbnailController()
     // 系统功能菜单状态
     private var menuIndex = 0
     // App 轮盘状态（停留式，DESIGN §3.1b：TV 长按弹出后松手停留，3s 无操作自动关）
@@ -254,6 +301,10 @@ final class OverlayCenter {
         overlayIdleTimer = nil
         stopRepeat()
         cancelConfirm(refresh: false)
+        pickerGeneration &+= 1
+        pickerFilterTask?.cancel()
+        pickerFilterTask = nil
+        thumbnails.deactivate()
         // 消失过渡：SwiftUI 侧 kind→nil 驱动缩放淡出，动画结束后仅 orderOut（面板常驻不销毁）
         withAnimation(Motion.overlay) { uiState.kind = nil }
         let closing = panel
@@ -356,6 +407,7 @@ final class OverlayCenter {
 
     private func pickerStep(_ delta: Int) {
         guard !pickerEntries.isEmpty else { return }
+        pickerUserNavigated = true
         pickerIndex = (pickerIndex + delta + pickerEntries.count) % pickerEntries.count
         sync()
     }
@@ -386,8 +438,11 @@ final class OverlayCenter {
         case .ok:
             if pickerEntries.indices.contains(pickerIndex) {
                 let target = pickerEntries[pickerIndex].window
+                let keyMapper = services?.keyMapper
                 close()
-                WindowSwitcher.activate(target)
+                WindowSwitcher.activate(target) { [weak keyMapper] in
+                    keyMapper?.windowMRU.touch(target.windowID)
+                }
             } else {
                 close()
             }
@@ -495,9 +550,57 @@ final class OverlayCenter {
     }
 
     private func reloadPickerEntries() {
-        pickerEntries = WindowSwitcher.pickerEntries(currentAppOnly: pickerCurrentAppOnly,
+        pickerGeneration &+= 1
+        let gen = pickerGeneration
+        pickerFilterTask?.cancel()
+        pickerFilterTask = nil
+        pickerUserNavigated = false
+
+        let snapshot = WindowSwitcher.pickerSnapshot(currentAppOnly: pickerCurrentAppOnly,
                                                      frontPid: frontApp?.processIdentifier)
-        pickerIndex = 0
+        services?.keyMapper?.windowMRU.pruneTo(existing: snapshot.allWindowIDs)
+        thumbnails.prune(keeping: snapshot.allWindowIDs)
+        pickerEntries = snapshot.entries
+        pickerIndex = snapshot.selected
+        // 缩略图：先用缓存铺首帧，再异步抓新图逐张刷新；若取窗失败或撤权则同步清掉界面副本
+        let ids = pickerEntries.map(\.window.windowID)
+        thumbnails.reload(ids: ids, into: uiState)
+
+        // 首帧不等待任何 AX 查询；仅当存在不在屏的有标题多窗 App 时在后台预算内异步过滤幽灵窗口
+        guard WindowSwitcher.hasGhostFilterCandidates(
+            snapshot.mruOrdered,
+            onScreenIDs: snapshot.onScreenIDs,
+            hiddenPIDs: snapshot.hiddenPIDs
+        ) else { return }
+
+        let mruOrdered = snapshot.mruOrdered
+        let onScreenIDs = snapshot.onScreenIDs
+        let hiddenPIDs = snapshot.hiddenPIDs
+        pickerFilterTask = Task.detached(priority: .userInitiated) { [weak self] in
+            let filtered = WindowSwitcher.dropGhosts(
+                mruOrdered,
+                onScreenIDs: onScreenIDs,
+                hiddenPIDs: hiddenPIDs,
+                budget: WindowSwitcher.defaultGhostFilterBudget,
+                isCancelled: { Task.isCancelled }
+            )
+            guard !Task.isCancelled else { return }
+            await MainActor.run { [weak self] in
+                guard let self, self.active == .windowPicker, self.pickerGeneration == gen else { return }
+                self.pickerFilterTask = nil
+                guard let updated = WindowSwitcher.reconcileFilteredEntries(
+                    currentEntries: self.pickerEntries,
+                    currentIndex: self.pickerIndex,
+                    userNavigated: self.pickerUserNavigated,
+                    filteredMRUOrder: filtered
+                ) else { return }
+                self.pickerEntries = updated.entries
+                self.pickerIndex = updated.selected
+                let keptIDs = Set(updated.entries.map(\.window.windowID))
+                self.uiState.pickerThumbnails = self.uiState.pickerThumbnails.filter { keptIDs.contains($0.key) }
+                self.sync()
+            }
+        }
     }
 
     // MARK: 面板（持久 HostingView：视图树只建一次，之后全部走 sync() 状态驱动）
@@ -576,6 +679,20 @@ final class OverlayCenter {
         }
         showHintBar(hints)
         DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(Self.profileHintMs)) { [weak self] in
+            guard let self, self.profileHintToken == token, self.active == nil else { return }
+            self.hideHintBar()
+        }
+    }
+
+    /// 短暂提示条：用于 JEV / Inbox 状态反馈（如「Inbox 已清空」），到点自动收起。
+    /// 浮层或功能层激活时不打扰当前提示条。
+    func showToast(_ text: String, key: RemoteKey? = .power, durationMs: Int = 1800) {
+        guard active == nil, model?.activeLayer == 0 else { return }
+        profileHintToken &+= 1
+        let token = profileHintToken
+        let keys = key.map { [$0] } ?? []
+        showHintBar([HintBarCatalog.Hint(keys: keys, text: text)])
+        DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(durationMs)) { [weak self] in
             guard let self, self.profileHintToken == token, self.active == nil else { return }
             self.hideHintBar()
         }
@@ -828,6 +945,7 @@ private struct OverlayRootView: View {
                     WindowPickerView(entries: state.pickerEntries,
                                      selected: state.pickerIndex,
                                      currentAppOnly: state.pickerCurrentAppOnly,
+                                     thumbnails: state.pickerThumbnails,
                                      frontAppName: state.frontAppName)
                 case .systemMenu:
                     SystemMenuView(selected: state.menuIndex, confirming: state.menuConfirming)
@@ -844,12 +962,16 @@ private struct OverlayRootView: View {
     }
 }
 
-/// 窗口选择器：横向卡片（App 图标 + 窗口标题），系统蓝描边高亮所选。
+/// 窗口选择器：横向卡片（窗口缩略图 + App 图标角标 + 窗口标题），系统蓝描边高亮所选。
+/// 缩略图未到/抓不到（最小化）时退回大图标。
 private struct WindowPickerView: View {
     let entries: [WindowSwitcher.PickerEntry]
     let selected: Int
     let currentAppOnly: Bool
+    let thumbnails: [CGWindowID: NSImage]
     let frontAppName: String?
+
+    private static let thumbSize = CGSize(width: 220, height: 138)
 
     var body: some View {
         VStack(spacing: 12) {
@@ -898,7 +1020,7 @@ private struct WindowPickerView: View {
             }
         }
         .padding(Spacing.sheetPadding)
-        .frame(maxWidth: 1000)
+        .frame(maxWidth: 1240)
         .background(.regularMaterial, in: RoundedRectangle(cornerRadius: Radius.overlay))
         .overlay(RoundedRectangle(cornerRadius: Radius.overlay)
             .stroke(Color(nsColor: .separatorColor), lineWidth: 1))
@@ -907,13 +1029,29 @@ private struct WindowPickerView: View {
 
     private func card(_ entry: WindowSwitcher.PickerEntry, isSelected: Bool) -> some View {
         VStack(spacing: 8) {
-            appIcon(entry.bundleID)
-                .frame(width: 60, height: 60)
+            ZStack(alignment: .bottomTrailing) {
+                if let thumb = thumbnails[entry.window.windowID] {
+                    Image(nsImage: thumb)
+                        .resizable()
+                        .aspectRatio(contentMode: .fit)
+                        .frame(width: Self.thumbSize.width, height: Self.thumbSize.height)
+                        .clipShape(RoundedRectangle(cornerRadius: 6))
+                        .overlay(RoundedRectangle(cornerRadius: 6)
+                            .stroke(Color(nsColor: .separatorColor), lineWidth: 0.5))
+                    appIcon(entry.bundleID)
+                        .frame(width: 28, height: 28)
+                        .offset(x: 4, y: 4)
+                } else {
+                    appIcon(entry.bundleID)
+                        .frame(width: 60, height: 60)
+                        .frame(width: Self.thumbSize.width, height: Self.thumbSize.height)
+                }
+            }
             Text(entry.window.title.isEmpty ? entry.appName : entry.window.title)
                 .font(.callout)
                 .lineLimit(2)
                 .multilineTextAlignment(.center)
-                .frame(width: 156)
+                .frame(width: Self.thumbSize.width)
             Text(entry.appName)
                 .font(.caption)
                 .foregroundStyle(.secondary)

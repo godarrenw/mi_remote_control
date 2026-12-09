@@ -1,0 +1,25 @@
+{
+  "manifestVersion": 2,
+  "id": "miremote-bridge",
+  "name": "MiRemote Bridge",
+  "version": "0.1.0",
+  "description": "Forwards Orca agent status and workspace lifecycle events to MiRemote over its local Unix domain socket.",
+  "engines": {
+    "orca": ">=1.4.246"
+  },
+  "execution": "trusted-worker",
+  "pluginApi": 1,
+  "main": "src/worker.ts",
+  "capabilities": [
+    { "kind": "agent:read" },
+    { "kind": "workspace:read" }
+  ],
+  "contributes": {
+    "events": [
+      { "on": "agent.status.changed" },
+      { "on": "workspace.created" },
+      { "on": "workspace.removed" },
+      { "on": "workspace.changed" }
+    ]
+  }
+}

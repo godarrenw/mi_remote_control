@@ -1,3 +1,4 @@
+import AppKit
 import Foundation
 import CoreBluetooth
 import CoreGraphics
@@ -278,7 +279,7 @@ enum SelfTest {
                 .layerMomentary(1), .layerToggle(2), .none,
                 .windowCycle(scope: "app"), .windowCycle(scope: "global"),
                 .tabJump(dir: 1, index: nil), .tabJump(dir: -1, index: nil), .tabJump(dir: nil, index: 3),
-                .focusInput, .mouseMode,
+                .focusInput, .mouseMode, .jevNextPending, .jevVoiceCommand,
                 .mouseScroll(MouseScroll(direction: .down, pixelsPerTick: 24, repeatMs: 32)),
                 .macro(steps: [.action(.keyStroke(key: "return", mods: [])),
                                .delay(ms: 100), .text("hello 世界"),
@@ -392,6 +393,135 @@ enum SelfTest {
             expect(WindowSwitcher.pickGlobalTarget(wins)?.windowID == 33, "全局切换有标题优先")
             expect(WindowSwitcher.pickGlobalTarget([wins[0], wins[1]])?.windowID == 22, "全局切换无标题兜底")
             expect(WindowSwitcher.pickGlobalTarget([wins[0]]) == nil, "单窗口不切换")
+            // MRU 排序：栈内按栈序，栈外保持 z 序接尾
+            let ordered = WindowSwitcher.orderByMRU(wins, mru: [33, 99, 11]).map(\.windowID)
+            expect(ordered == [33, 11, 22], "WindowSwitcher MRU 排序")
+            expect(WindowSwitcher.orderByMRU(wins, mru: []).map(\.windowID) == [11, 22, 33], "无 MRU 保持 z 序")
+        }
+        do {
+            // 切换世代防过期回调 + owner 隔离的 MRU 提供器生命周期
+            let g1 = WindowSwitcher.beginActivationGeneration()
+            expect(WindowSwitcher.isCurrentActivationGeneration(g1), "新切窗世代立即生效")
+            let g2 = WindowSwitcher.beginActivationGeneration()
+            expect(g2 != g1 && !WindowSwitcher.isCurrentActivationGeneration(g1) && WindowSwitcher.isCurrentActivationGeneration(g2),
+                   "后续切窗使旧世代失效")
+
+            let ownerA = UUID()
+            let ownerB = UUID()
+            WindowSwitcher.setMRUProvider(owner: ownerA) { [101] }
+            expect(WindowSwitcher.currentMRU() == [101], "注册 ownerA MRU provider 生效")
+            WindowSwitcher.setMRUProvider(owner: ownerB) { [202] }
+            WindowSwitcher.clearMRUProvider(owner: ownerA)
+            expect(WindowSwitcher.currentMRU() == [202], "旧 ownerA 注销不清除新 ownerB 的 MRU provider")
+            WindowSwitcher.clearMRUProvider(owner: ownerB)
+            expect(WindowSwitcher.currentMRU().isEmpty, "当前 ownerB 注销后清空 MRU provider")
+        }
+        do {
+            // 激活规划：同名隐藏标签页优先按标签按钮切换，不被不同 ID 的同名可见窗截胡
+            typealias W = WindowSwitcher.WindowInfo
+            typealias C = WindowSwitcher.AXWindowCandidate
+            let targetTab = W(pid: 1, windowID: 200, title: "zsh")
+            let plan = WindowSwitcher.planActivation(
+                target: targetTab,
+                axWindows: [C(index: 0, windowID: 100, title: "zsh")],
+                tabButtonTitles: ["zsh", "zsh"]
+            )
+            expect(plan == .pressTabs(indices: [0, 1], fallbackAXIndex: nil), "同名隐藏标签不被同名可见窗口截胡")
+            expect(WindowSwitcher.planActivation(target: targetTab,
+                                                 axWindows: [C(index: 0, windowID: 100, title: "zsh")],
+                                                 tabButtonTitles: []) == .skyLight,
+                   "不同 ID 同名窗口无标签时走 SkyLight 兜底")
+            expect(WindowSwitcher.planActivation(target: targetTab,
+                                                 axWindows: [C(index: 0, windowID: nil, title: "zsh")],
+                                                 tabButtonTitles: []) == .raiseAXWindow(index: 0),
+                   "私有 AX 符号缺失时退回标题匹配")
+        }
+        expect(PrivateAXWindow.loadSymbol(open: { _ in nil }) == nil, "PrivateAXWindow 库缺失时安全降级")
+        expect(SkyLightFocus.loadSymbols(open: { _ in nil }) == nil
+               && !SkyLightFocus.focus(pid: 1, windowID: 1, symbols: nil),
+               "SkyLightFocus 符号缺失时静默降级")
+        expect(SkyLightSpaces.loadSymbols(open: { _ in nil }) == nil
+               && SkyLightSpaces.placement(of: 1, symbols: nil) == nil,
+               "SkyLightSpaces 符号缺失时安全降级")
+        do {
+            // 跨 Space 感知的已关闭标签过滤：同 Space 幽灵丢弃，活隐藏标签/其他 Space 同名窗/独立无标签窗全部保留
+            typealias W = WindowSwitcher.WindowInfo
+            typealias Tabbed = WindowSwitcher.TabbedAXWindow
+            let tabbed = Tabbed(windowID: 5271, tabTitles: ["A", "B", "C"])
+            let wins = [
+                W(pid: 1, windowID: 5271, title: "B"),
+                W(pid: 1, windowID: 4063, title: "C"),
+                W(pid: 1, windowID: 2987, title: "C"),
+                W(pid: 1, windowID: 584, title: "A"),
+                W(pid: 1, windowID: 6001, title: "OtherSpaceHiddenTab"),
+                W(pid: 1, windowID: 997, title: "B"),
+                W(pid: 1, windowID: 999, title: "zombie"),
+                W(pid: 1, windowID: 7001, title: "A"),
+                W(pid: 1, windowID: 8001, title: "A"),
+            ]
+            let placements: [CGWindowID: WindowSpacePlacement] = [
+                4063: .currentSpaceOnly,
+                2987: .currentSpaceOnly,
+                584: .noSpace,
+                6001: .noSpace,
+                997: .currentSpaceOnly,
+                999: .currentSpaceOnly,
+                7001: .otherSpace,
+            ]
+            let kept = WindowSwitcher.filterGroupWindows(
+                wins,
+                axWindowIDs: [5271, 8001],
+                tabbedWindows: [tabbed],
+                onScreenIDs: [5271, 8001],
+                spacePlacements: placements,
+                hasWindowIDAPI: true,
+                hasSpaceAPI: true
+            ).map(\.windowID)
+            expect(kept == [5271, 4063, 2987, 584, 6001, 7001, 8001],
+                   "同 Space 无配额幽灵过滤且保守保留 noSpace/同名候选/跨 Space/独立窗")
+            expect(WindowSwitcher.filterGroupWindows(
+                wins, axWindowIDs: [5271], tabbedWindows: [], onScreenIDs: [5271],
+                spacePlacements: placements, hasWindowIDAPI: true, hasSpaceAPI: true
+            ).map(\.windowID) == wins.map(\.windowID), "无原生标签栏窗口完整保留")
+            expect(WindowSwitcher.filterGroupWindows(
+                wins, axWindowIDs: [5271], tabbedWindows: [tabbed], onScreenIDs: [5271],
+                spacePlacements: placements, hasWindowIDAPI: true, hasSpaceAPI: false
+            ).map(\.windowID) == wins.map(\.windowID), "Space API 不可用时保守保留全部窗口")
+            expect(WindowSwitcher.filterGroupWindows(
+                [W(pid: 1, windowID: 5271, title: "~/Code — zsh"), W(pid: 1, windowID: 584, title: "~/Docs — zsh")],
+                axWindowIDs: [5271],
+                tabbedWindows: [Tabbed(windowID: 5271, tabTitles: ["~/Code", "~/Docs"])],
+                onScreenIDs: [5271],
+                spacePlacements: [584: .currentSpaceOnly],
+                hasWindowIDAPI: true,
+                hasSpaceAPI: true
+            ).map(\.windowID) == [5271, 584], "标题格式与标签不一致时不误删隐藏标签")
+        }
+        expect(WindowMRU.selfCheck(), "WindowMRU 压栈/清理自测")
+        do {
+            // 分组：MRU 序 [G1, Chrome, G2, G3, Feishu] → 同 App 紧挨：[G1, G2, G3, Chrome, Feishu]；
+            // 默认选中仍是 MRU 第二个（Chrome，下标 3），一按 OK 回切
+            typealias W = WindowSwitcher.WindowInfo
+            let mru = [W(pid: 1, windowID: 11, title: "G1"), W(pid: 2, windowID: 21, title: "Chrome"),
+                       W(pid: 1, windowID: 12, title: "G2"), W(pid: 1, windowID: 13, title: "G3"),
+                       W(pid: 3, windowID: 31, title: "Feishu")]
+            let grouped = WindowSwitcher.groupByApp(mru)
+            expect(grouped.map(\.windowID) == [11, 12, 13, 21, 31], "选择器同 App 窗口分组、App 按最近使用排")
+            expect(WindowSwitcher.defaultSelection(grouped: grouped, mruOrdered: mru) == 3, "默认选中=上一个用过的窗口")
+            expect(WindowSwitcher.defaultSelection(grouped: [mru[0]], mruOrdered: [mru[0]]) == 0, "单窗口默认 0")
+            expect(WindowSwitcher.defaultSelection(grouped: grouped, mruOrdered: [mru[0]]) == 1, "无 MRU 信息退回 1")
+        }
+        expect(WindowThumbnailCache.selfCheck(), "缩略图新鲜度/尺寸自测")
+        MainActor.assumeIsolated {
+            var allowed = true
+            let cache = WindowThumbnailCache(hasCapturePermission: { allowed })
+            cache.storeForTesting(NSImage(size: NSSize(width: 10, height: 10)), for: 77)
+            allowed = false
+            var invalidated = false
+            _ = cache.capture([77], onImage: { _, _ in }, onInvalidate: { invalidated = true })
+            expect(invalidated, "缩略图权限撤回同步触发失效回调")
+            allowed = true
+            expect(cache.images(for: [77]).isEmpty, "缩略图权限撤回在 capture 阶段已清空缓存")
         }
 
         // Presets-1. 所有预设的每个 KeyBinding 能被 JSONEncoder/Decoder 无损往返
@@ -1029,19 +1159,40 @@ enum SelfTest {
             expect(AgentEvent.parse(line: #"{"event":"reboot"}"#) == nil, "AgentEvent 未知事件丢弃")
         }
 
-        // EV-2. socket 路径生成 + 等待列表状态机（同 session 去重、done 移除）
+        // EV-2. socket/inbox 路径生成 + 统一收件箱状态机（去重、done→unreviewedDone、优先级、markReviewed、inbox.json 落盘）
         do {
             expect(EventListener.socketPath().hasSuffix("/MiRemote/events.sock"),
                    "events.sock 路径生成", EventListener.socketPath())
-            let listener = EventListener()
+            expect(EventListener.inboxPath().hasSuffix("/MiRemote/inbox.json"),
+                   "inbox.json 路径生成", EventListener.inboxPath())
+            let tmpInbox = FileManager.default.temporaryDirectory
+                .appendingPathComponent("miremote-inbox-test-\(ProcessInfo.processInfo.processIdentifier).json").path
+            defer { try? FileManager.default.removeItem(atPath: tmpInbox) }
+            let listener = EventListener(inboxPath: tmpInbox)
             listener.track(AgentEvent(kind: .waitingApproval, source: "cc", session: "a", cwd: "/1", message: "m1"))
             listener.track(AgentEvent(kind: .agentNeedsInput, source: "cc", session: "b", cwd: "/2", message: "m2"))
             listener.track(AgentEvent(kind: .waitingApproval, source: "cc", session: "a", cwd: "/1", message: "m3"))
             expect(listener.pendingApprovals.count == 2
                    && listener.pendingApprovals.first { $0.session == "a" }?.message == "m3",
                    "pendingApprovals 同 session 去重更新")
-            listener.track(AgentEvent(kind: .agentDone, source: "cc", session: "a", cwd: "/1", message: ""))
-            expect(listener.pendingApprovals.map(\.session) == ["b"], "agent_done 移除对应 session")
+            listener.track(AgentEvent(kind: .agentDone, source: "cc", session: "a", cwd: "", message: ""))
+            expect(listener.pendingApprovals.map(\.session) == ["b"], "agent_done 从 pendingApprovals 移除对应 session")
+            expect(listener.inboxItems.first { $0.session == "a" }?.kind == .unreviewedDone
+                   && listener.inboxItems.first { $0.session == "a" }?.cwd == "/1",
+                   "agent_done 转为 unreviewedDone 并继承原 cwd")
+            expect(listener.nextPending()?.session == "b",
+                   "nextPending 优先返回 waitingApproval/agentNeedsInput")
+            expect(listener.markReviewed(session: "b") && listener.nextPending()?.session == "a",
+                   "markReviewed 移除后 nextPending 返回 unreviewedDone")
+            let dec = JSONDecoder()
+            dec.dateDecodingStrategy = .iso8601
+            let persisted = (try? Data(contentsOf: URL(fileURLWithPath: tmpInbox)))
+                .flatMap { try? dec.decode(InboxSnapshot.self, from: $0) }
+            expect(persisted?.next?.session == "a" && persisted?.items.map(\.session) == ["a"],
+                   "inbox.json 持久化快照与 next/items 一致")
+            listener.track(AgentEvent(kind: .markReviewed, source: "cli", session: "a", cwd: "", message: ""))
+            expect(listener.nextPending() == nil && listener.inboxItems.isEmpty,
+                   "mark_reviewed 事件清空对应会话")
         }
 
         // EV-3. Claude hooks 注入合并：幂等 + 保留用户已有条目 + 卸载还原（临时目录实测文件操作）
@@ -1097,9 +1248,35 @@ enum SelfTest {
                    "doubleMs 默认 250（有双击绑定时窗口必须 >0）", "\(cfg.settings.doubleMs)")
         }
 
-        // FX-2. 鼠标模式入口（P4）：默认配置电源长按 = mouse_mode。
-        expect(defaultConfig().profiles["global"]?["power"]?.hold == .mouseMode,
-               "默认配置：电源长按=鼠标模式入口")
+        // FX-2. 电源键升级为 JEV / Inbox Hub（v9），鼠标模式迁入层2。
+        do {
+            let p = defaultConfig().profiles["global"]?["power"]
+            expect(p?.tap == .jevNextPending
+                   && p?.hold == .jevVoiceCommand
+                   && p?.double == .jevVoiceCommand
+                   && p?.layers?["2"] == .mouseMode,
+                   "默认配置：电源键=JEV/Inbox Hub，鼠标模式迁入层2")
+        }
+
+        // v2-10. v8→v9：电源键迁移到 JEV/Inbox Hub + Orca 预设补齐（用户自定义保留）。
+        do {
+            var old = defaultConfig()
+            old.version = 8
+            old.profiles["global"]?["power"] = KeyBinding(tap: .system("display_sleep"),
+                                                          hold: .mouseMode,
+                                                          layers: ["2": .focusInput])
+            old.profiles.removeValue(forKey: "com.stablyai.orca")
+            let cfg = migrateConfigIfNeeded(old)
+            let p = cfg.profiles["global"]?["power"]
+            expect(cfg.version == MappingConfig.currentVersion
+                   && p?.tap == .jevNextPending
+                   && p?.hold == .jevVoiceCommand
+                   && p?.double == .jevVoiceCommand
+                   && p?.layers?["2"] == .mouseMode
+                   && cfg.profiles["com.stablyai.orca"]?["menu"]?.layers?["2"]
+                       == .keyStroke(key: "k", mods: ["left_cmd"]),
+                   "v8→v9 电源键升级为 JEV/Inbox Hub 并补齐 Orca 预设")
+        }
 
         // FX-3. MRU 回切纯逻辑（P6）：压栈去重/截断 + 回切目标挑选。
         do {
@@ -1129,6 +1306,12 @@ enum SelfTest {
         // FX-5. vibe 对齐抽查：ChatGPT 桌面预设入库、飞书静音键改官方值、
         // 零同按原则下预设不占 TV hold（长按让位全局 App 轮盘）、不含 OK 手势。
         do {
+            expect(Presets.workPresets.contains { $0.id == "ai_orca" }
+                   && Presets.orca.bundleID == "com.stablyai.orca"
+                   && Presets.orca.bindings["ok"]?.hold == .keyStroke(key: "c", mods: ["left_ctrl"])
+                   && Presets.orca.bindings["ok"]?.layers?["2"] == .keyStroke(key: "a", mods: ["left_cmd", "left_option"])
+                   && Presets.orca.bindings["up"]?.layers?["2"] == .keyStroke(key: "f7", mods: ["left_shift"]),
+                   "Orca 预设（层0 + 层1/2 快捷键）")
             expect(Presets.workPresets.contains { $0.id == "ai_chatgpt_desktop" }
                    && Presets.chatGPT.bundleID == "com.openai.chat"
                    && Presets.chatGPT.bindings["menu"]?.layers?["2"] == .keyStroke(key: "k", mods: ["left_cmd"]),
@@ -1344,26 +1527,20 @@ enum SelfTest {
                    "中断语音流保留上一段完整 WAV")
         }
 
-        // AudioPlaybackRingBuffer：即使缓冲刚被读空，仍需等预提交的静音周期走完才算排空
         do {
             let ring = AudioPlaybackRingBuffer(capacity: 128)
-            expect(ring.isDrained(requiredSilentReads: AudioBridge.drainSilentBufferCount),
-                   "空缓冲无需额外静音轮次即可停机")
+            expect(ring.prepareToStop() == .noAudio, "零帧语音流可以直接停机")
+            ring.beginRendering()
             ring.write([0.25, -0.25])
-            var out = [Float](repeating: 0, count: 4)
-            let read = out.withUnsafeMutableBufferPointer { buf in
-                ring.read(into: buf.baseAddress!, count: 4)
-            }
-            expect(read == 2 && ring.count == 0
-                   && !ring.isDrained(requiredSilentReads: AudioBridge.drainSilentBufferCount),
-                   "读空有效音频后仍需等待预提交 AudioQueue 缓冲排空")
-            for _ in 0..<AudioBridge.drainSilentBufferCount {
-                out.withUnsafeMutableBufferPointer { buf in
-                    _ = ring.read(into: buf.baseAddress!, count: 4)
+            var out = [Float](repeating: -1, count: 4)
+            out.withUnsafeMutableBufferPointer { buffer in
+                ring.submit(into: buffer.baseAddress!, count: buffer.count) {
+                    expect(ring.prepareToStop() == .waitingForSamples,
+                           "最后一批音频提交期间继续等待")
                 }
             }
-            expect(ring.isDrained(requiredSilentReads: AudioBridge.drainSilentBufferCount),
-                   "经历足够静音回调后判定尾音排空")
+            expect(out == [0.25, -0.25, 0, 0] && ring.prepareToStop() == .ready,
+                   "尾音交给 AudioQueue 后可以请求异步停机")
         }
 
         // 语音触发状态机：tap 只在按下发键、松开不补发；double 保持双击开始 / 单击结束。

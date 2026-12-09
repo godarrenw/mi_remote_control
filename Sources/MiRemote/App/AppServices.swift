@@ -174,6 +174,35 @@ func migrateConfigIfNeeded(_ input: MappingConfig) -> MappingConfig {
         Presets.apply(Presets.feishu, to: &cfg)
         cfg.version = 8
     }
+    if cfg.version < 9 {
+        // v9：电源键升级为 JEV / Inbox Hub 入口（短按下一待办，双击/长按语音指令）；
+        // 鼠标模式开关迁至控制模式（层2）电源键；补齐 Orca 预设（不改写用户自建 Profile）。
+        var g = cfg.profiles["global"] ?? [:]
+        var power = g["power"] ?? KeyBinding()
+        if power.tap == nil || power.tap == .system("display_sleep") {
+            power.tap = .jevNextPending
+        }
+        if power.hold == nil || power.hold == .mouseMode {
+            power.hold = .jevVoiceCommand
+        }
+        if power.double == nil {
+            power.double = .jevVoiceCommand
+        }
+        var layers = power.layers ?? [:]
+        if layers["2"] == nil || layers["2"] == .focusInput {
+            layers["2"] = .mouseMode
+        }
+        power.layers = layers
+        g["power"] = power
+        cfg.profiles["global"] = g
+        Presets.apply(Presets.orca, to: &cfg)
+        cfg.version = 9
+    }
+    if cfg.version < 10 {
+        // v10：Orca 内音量上下键默认改为 PageUp / PageDown 翻页（不覆盖用户已有自定义）。
+        Presets.apply(Presets.orca, to: &cfg)
+        cfg.version = 10
+    }
     return cfg
 }
 
@@ -269,9 +298,12 @@ func defaultConfig() -> MappingConfig {
         "tv":      KeyBinding(tap: .layerToggle(2),
                               hold: .overlay("app_wheel"),
                               layers: ["1": .system("app_expose")]),
-        // 电源长按 = 鼠标模式开关（P4：给 mouse_mode 一个开箱可达的默认入口；
-        // 方向键移动指针、OK=左键。tap 保持键帽语义的显示器睡眠）。
-        "power":   KeyBinding(tap: .system("display_sleep"), hold: .mouseMode),
+        // 电源键 = JEV / Inbox Hub（短按=下一待处理会话，双击/长按=语音指令/消歧）；
+        // 鼠标模式开关迁至控制模式（层2）电源键，保留开箱可达入口。
+        "power":   KeyBinding(tap: .jevNextPending,
+                              hold: .jevVoiceCommand,
+                              double: .jevVoiceCommand,
+                              layers: ["2": .mouseMode]),
         "volUp":   KeyBinding(tap: .system("volume_up")),
         "volDown": KeyBinding(tap: .system("volume_down")),
         "voice":   KeyBinding(tap: .voice),
@@ -430,7 +462,7 @@ final class VoiceBridgeApp: ATVVBridgeDelegate {
             self.sink = sinkOverride
             return
         }
-        var sinks: [PCMSink] = [AudioBridge(deviceName: outputName)]
+        var sinks: [PCMSink] = [AudioBridge(deviceName: outputName), SessionWAVArchiveSink()]
         if let wavPath {
             sinks.append(WAVSink(url: URL(fileURLWithPath: wavPath)))
         }
@@ -732,6 +764,8 @@ final class KeyMapperApp: MappingEngineDelegate {
     /// 主线程维护（NSWorkspace 通知在主线程投递）；App 轮盘 UI 直接读，
     /// `app_mru_back` 动作经主线程走 activateMRUBack()。
     private(set) var mruExternalApplications: [NSRunningApplication] = []
+    /// 窗口级 MRU（选择器排序 / 全局窗口切换用），主线程维护。
+    let windowMRU = WindowMRU()
     private static let mruCapacity = 5   // App 轮盘容量（五大 App 目标，DESIGN §3.1b）
 
     /// MRU 压栈纯逻辑（自测覆盖）：去重后插到栈顶，截断到 cap。
@@ -771,6 +805,8 @@ final class KeyMapperApp: MappingEngineDelegate {
 
     /// 前台切换 observer token：stop/deinit 时移除，防旧服务泄漏与回调叠加。
     private var activateObserver: NSObjectProtocol?
+    private let mruProviderOwner = UUID()
+    private var invalidated = false
 
     init(config: MappingConfig, verbose: Bool) {
         self.verbose = verbose
@@ -784,6 +820,12 @@ final class KeyMapperApp: MappingEngineDelegate {
             engine.setActiveProfile(front.bundleIdentifier)
             onActiveApplication?(front.bundleIdentifier)
         }
+        WindowSwitcher.setMRUProvider(owner: mruProviderOwner) { [weak self] in self?.windowMRU.snapshot() ?? [] }
+        if Thread.isMainThread {
+            windowMRU.start()
+        } else {
+            DispatchQueue.main.async { [windowMRU] in windowMRU.start() }
+        }
         // 前台 app 变化 → 自动切 profile。忽略本进程（设置窗口拿到前台不改 profile）。
         activateObserver = NSWorkspace.shared.notificationCenter.addObserver(
             forName: NSWorkspace.didActivateApplicationNotification, object: nil, queue: nil) { [weak self] note in
@@ -795,6 +837,7 @@ final class KeyMapperApp: MappingEngineDelegate {
             }
             self.lastExternalApplication = app
             self.pushMRU(app)
+            self.windowMRU.noteFocusedWindow(of: app)
             self.engine.setActiveProfile(app.bundleIdentifier)
             self.onActiveApplication?(app.bundleIdentifier)
         }
@@ -802,10 +845,19 @@ final class KeyMapperApp: MappingEngineDelegate {
 
     /// 服务停止时显式解除通知订阅（closure observer 强持有直至 remove）。
     func invalidate() {
+        guard !invalidated else { return }
+        invalidated = true
         if let activateObserver {
             NSWorkspace.shared.notificationCenter.removeObserver(activateObserver)
         }
         activateObserver = nil
+        if Thread.isMainThread {
+            windowMRU.stop()
+        } else {
+            let mru = windowMRU
+            DispatchQueue.main.async { mru.stop() }
+        }
+        WindowSwitcher.clearMRUProvider(owner: mruProviderOwner)
     }
 
     deinit { invalidate() }
@@ -885,8 +937,12 @@ final class AppServices {
     let voiceApp: VoiceBridgeApp
     let bridge: ATVVBridge
     let health = HealthMonitor()
-    /// 等待批准提醒：本地 socket 收 Claude Code hook 事件（GUI/CLI 服务模式都监听）。
-    let eventListener = EventListener()
+    /// 等待批准提醒：本地 socket 收 Claude Code hook 事件（GUI/CLI 服务模式都监听），并持久化 inbox.json。
+    let eventListener = EventListener(inboxPath: EventListener.inboxPath())
+    /// GUI 模式挂载的轻量提示条回调（主线程调用）。
+    var onToast: ((String) -> Void)?
+    /// GUI 模式挂载的 JEV 语音/文字指令浮窗入口（主线程调用）。
+    var onJevCommandPanel: (() -> Void)?
     private(set) var keyMapper: KeyMapperApp?
     private var keyInput: KeyInputService?
     private(set) var started = false
@@ -894,6 +950,7 @@ final class AppServices {
     /// 睡眠与唤醒订阅由 stop 移除。
     private var workspaceObservers: [NSObjectProtocol] = []
     private var exitSignals: [DispatchSourceSignal] = []
+    private var fallbackVisitedIDs: Set<String> = []
 
     /// 启动期语音触发三级合并（纯函数，供自测）：内置默认 ← 配置 global 规则 ← CLI 标志。
     /// cliIME 双层 Optional：nil=CLI 未给；.some(nil)=--ime none（不切输入法）；.some(v)=指定前缀。
@@ -971,6 +1028,8 @@ final class AppServices {
             let km = KeyMapperApp(config: config, verbose: options.verbose)
             // app_mru_back 动作出口：切到 MRU 栈里的上一个外部 App（P6 核心侧）。
             ActionRunner.onAppMRUBack = { [weak km] in km?.activateMRUBack() }
+            ActionRunner.onJevNextPending = { [weak self] in self?.handleJevNextPending() }
+            ActionRunner.onJevVoiceCommand = { [weak self] in self?.handleJevVoiceCommand() }
             let input = KeyInputService(target: km, health: health)
             keyMapper = km
             keyInput = input
@@ -1029,6 +1088,8 @@ final class AppServices {
         workspaceObservers.removeAll()
         keyMapper?.invalidate()
         ActionRunner.onAppMRUBack = nil
+        ActionRunner.onJevNextPending = nil
+        ActionRunner.onJevVoiceCommand = nil
         // shell 动作派生的活动进程组：TERM→KILL 清扫，超时承诺随服务生命周期兑现。
         ShellProcessRegistry.shared.terminateAll()
         if !micRestored {
@@ -1068,6 +1129,258 @@ final class AppServices {
         }
         reinstallMapping { verified in
             completion(HealthMonitor.runRepair(runtime: before) { verified })
+        }
+    }
+
+    // MARK: - JEV / Inbox Hub 动作处理
+
+    private func handleJevNextPending() {
+        let current = currentOrcaWorktree()
+        // 用户已在当前工作区查看，先清掉当前工作区的积压通知，保证第一下就切到下一个工作区
+        if current.id != nil || current.path != nil {
+            eventListener.markReviewedForWorktree(id: current.id, path: current.path)
+        }
+        if let item = eventListener.nextPending(excludingWorktreeID: current.id, excludingPath: current.path) {
+            eventListener.markReviewed(session: item.session)
+            let dirName = item.cwd.isEmpty ? item.session : (item.cwd as NSString).lastPathComponent
+            log("JEV 跳转下一待处理会话：\(dirName) (\(item.kind.rawValue))")
+            DispatchQueue.main.async { [weak self] in
+                self?.onToast?("前往：\(dirName)")
+            }
+            guard !item.cwd.isEmpty else { return }
+            let targetSelector = item.cwd.hasPrefix("/") ? "path:\(item.cwd)" : "id:\(item.cwd)"
+            activateOrcaWorktree(selector: targetSelector)
+            return
+        }
+
+        // Inbox 为空时兜底：直查 Orca 具体活跃窗口（含 Antigravity/终端标签页及未读 Worktree，按最新时间倒序）
+        if let fallback = nextOrcaFallbackTarget(currentID: current.id) {
+            log("Inbox 为空，兜底切到 Orca 活跃窗口：\(fallback.label)")
+            DispatchQueue.main.async { [weak self] in
+                self?.onToast?("前往：\(fallback.label)")
+            }
+            if fallback.isTerminal {
+                activateOrcaTerminal(handle: fallback.id)
+            } else {
+                activateOrcaWorktree(selector: "id:\(fallback.id)")
+            }
+            return
+        }
+
+        log("Inbox 为空，且 Orca 无未读或运行中工作区")
+        DispatchQueue.main.async { [weak self] in
+            self?.onToast?("Inbox 已清空")
+        }
+    }
+
+    private func runOrcaJSON(_ args: [String]) -> [String: Any]? {
+        let orcaBin = "/Applications/Orca.app/Contents/Resources/bin/orca"
+        guard FileManager.default.isExecutableFile(atPath: orcaBin) else { return nil }
+        let p = Process()
+        p.executableURL = URL(fileURLWithPath: orcaBin)
+        p.arguments = args
+        let pipe = Pipe()
+        p.standardOutput = pipe
+        p.standardError = FileHandle.nullDevice
+        do {
+            try p.run()
+            let data = pipe.fileHandleForReading.readDataToEndOfFile()
+            p.waitUntilExit()
+            guard p.terminationStatus == 0 else { return nil }
+            return try JSONSerialization.jsonObject(with: data) as? [String: Any]
+        } catch {
+            return nil
+        }
+    }
+
+    private func currentOrcaWorktree() -> (id: String?, path: String?) {
+        let wt = (runOrcaJSON(["worktree", "current", "--json"])?["result"] as? [String: Any])?["worktree"] as? [String: Any]
+        return (wt?["id"] as? String, wt?["path"] as? String)
+    }
+
+    private func activateOrcaWorktree(selector: String) {
+        runOrcaActivateAndFocus(["worktree", "activate", "--worktree", selector])
+    }
+
+    private func activateOrcaTerminal(handle: String) {
+        runOrcaActivateAndFocus(["terminal", "switch", "--terminal", handle])
+    }
+
+    private func runOrcaActivateAndFocus(_ args: [String]) {
+        let orcaBin = "/Applications/Orca.app/Contents/Resources/bin/orca"
+        let executable = FileManager.default.isExecutableFile(atPath: orcaBin) ? orcaBin : "/usr/bin/env"
+        let finalArgs = executable == orcaBin ? args : ["orca"] + args
+        let p = Process()
+        p.executableURL = URL(fileURLWithPath: executable)
+        p.arguments = finalArgs
+        do {
+            try p.run()
+            p.waitUntilExit()
+        } catch {
+            log("调用 orca 切窗失败：\(error)")
+        }
+        // 激活 Orca 前台窗口并安全聚焦对话输入框 / TUI 终端
+        if let url = NSWorkspace.shared.urlForApplication(withBundleIdentifier: "com.stablyai.orca") {
+            let cfg = NSWorkspace.OpenConfiguration()
+            cfg.activates = true
+            NSWorkspace.shared.openApplication(at: url, configuration: cfg) { _, _ in
+                DispatchQueue.global(qos: .userInitiated).asyncAfter(deadline: .now() + 0.45) {
+                    FocusInput.perform()
+                }
+            }
+        }
+    }
+
+    private func nextOrcaFallbackTarget(currentID: String? = nil) -> (isTerminal: Bool, id: String, label: String)? {
+        // 并行拉取 current / worktree list / terminal list，减少电源键切窗延迟
+        var activeID = currentID
+        var listRoot: [String: Any]?
+        var termRoot: [String: Any]?
+        let group = DispatchGroup()
+        if activeID == nil {
+            group.enter()
+            DispatchQueue.global(qos: .userInitiated).async {
+                activeID = self.currentOrcaWorktree().id
+                group.leave()
+            }
+        }
+        group.enter()
+        DispatchQueue.global(qos: .userInitiated).async {
+            listRoot = self.runOrcaJSON(["worktree", "list", "--limit", "100", "--json"])
+            group.leave()
+        }
+        group.enter()
+        DispatchQueue.global(qos: .userInitiated).async {
+            termRoot = self.runOrcaJSON(["terminal", "list", "--include-visual-layouts", "--limit", "100", "--json"])
+            group.leave()
+        }
+        group.wait()
+
+        guard let result = listRoot?["result"] as? [String: Any],
+              let worktrees = result["worktrees"] as? [[String: Any]] else {
+            return nil
+        }
+
+        let tRes = termRoot?["result"] as? [String: Any]
+        let terms = tRes?["terminals"] as? [[String: Any]] ?? []
+        let layouts = tRes?["visualLayouts"] as? [[String: Any]] ?? []
+
+        // 从 visualLayouts 提取真实标签名，以及当前工作区正在聚焦的 activeTabId
+        var tabTitles: [String: String] = [:]
+        var activeTabIDs: Set<String> = []
+        func walkLayout(_ node: Any, inActiveWorktree: Bool) {
+            if let arr = node as? [Any] {
+                for item in arr { walkLayout(item, inActiveWorktree: inActiveWorktree) }
+            } else if let dict = node as? [String: Any] {
+                let isCurrWT = inActiveWorktree || ((dict["worktreeId"] as? String) == activeID && activeID != nil)
+                if isCurrWT, let activeTab = dict["activeTabId"] as? String, !activeTab.isEmpty {
+                    activeTabIDs.insert(activeTab)
+                }
+                if let root = dict["root"] { walkLayout(root, inActiveWorktree: isCurrWT) }
+                if let tabs = dict["tabs"] as? [[String: Any]] {
+                    for tab in tabs {
+                        if let tid = tab["tabId"] as? String,
+                           let title = (tab["title"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
+                           !tid.isEmpty, !title.isEmpty {
+                            tabTitles[tid] = title
+                        }
+                    }
+                }
+                if let children = dict["children"] { walkLayout(children, inActiveWorktree: isCurrWT) }
+            }
+        }
+        walkLayout(layouts, inActiveWorktree: false)
+
+        var worktreeByID: [String: [String: Any]] = [:]
+        for w in worktrees where !(w["isArchived"] as? Bool ?? false) {
+            if let wid = w["id"] as? String, !wid.isEmpty {
+                worktreeByID[wid] = w
+            }
+        }
+
+        struct Candidate {
+            let isTerminal: Bool
+            let id: String
+            let label: String
+            let urgent: Bool
+            let lastAt: Int64
+        }
+
+        let nowMs = Int64(Date().timeIntervalSince1970 * 1000)
+        let recentWindowMs: Int64 = 24 * 3600 * 1000
+        var items: [Candidate] = []
+        var coveredWorktrees: Set<String> = []
+
+        for t in terms {
+            guard let handle = t["handle"] as? String, !handle.isEmpty,
+                  !(t["orphaned"] as? Bool ?? false),
+                  let wid = t["worktreeId"] as? String, !wid.isEmpty, wid != "global-floating-terminal",
+                  let tabID = t["tabId"] as? String, let tabTitle = tabTitles[tabID],
+                  let wt = worktreeByID[wid] else { continue }
+
+            // 跳过当前正在看的那一个标签页，保证第一下就切到别的窗口
+            if activeTabIDs.contains(tabID) {
+                continue
+            }
+
+            let unread = wt["isUnread"] as? Bool ?? false
+            let status = (wt["workspaceStatus"] as? String ?? "").lowercased()
+            let isUrgent = unread || status == "waiting" || status == "blocked" || status == "needs-input"
+            let lastOut = (t["lastOutputAt"] as? NSNumber)?.int64Value ?? 0
+            let wtLastAct = (wt["lastActivityAt"] as? NSNumber)?.int64Value ?? 0
+            // 部分刚打开或无新输出的标签页 lastOutputAt 为空，回退参考所属工作区 24h 活跃时间
+            let effectiveAt = lastOut > 0 ? lastOut : wtLastAct
+            let isRecent = effectiveAt > 0 && (nowMs - effectiveAt) <= recentWindowMs
+            guard isUrgent || isRecent else { continue }
+
+            coveredWorktrees.insert(wid)
+            let wtName = (wt["displayName"] as? String).flatMap { $0.isEmpty ? nil : $0 }
+                ?? ((wt["path"] as? String).map { ($0 as NSString).lastPathComponent })
+                ?? wid
+            let rawTitle = (t["title"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+            let label = tabTitle != rawTitle ? tabTitle : "\(wtName) · \(tabTitle)"
+            items.append(Candidate(isTerminal: true, id: handle, label: label, urgent: isUrgent, lastAt: effectiveAt))
+        }
+
+        // 补充没有终端但亮小铃铛/等待输入的工作区（如原生对话窗口）
+        for (wid, wt) in worktreeByID where wid != activeID && !coveredWorktrees.contains(wid) {
+            let unread = wt["isUnread"] as? Bool ?? false
+            let status = (wt["workspaceStatus"] as? String ?? "").lowercased()
+            let isUrgent = unread || status == "waiting" || status == "blocked" || status == "needs-input"
+            guard isUrgent else { continue }
+            let lastAct = (wt["lastActivityAt"] as? NSNumber)?.int64Value ?? 0
+            let label = (wt["displayName"] as? String).flatMap { $0.isEmpty ? nil : $0 }
+                ?? ((wt["path"] as? String).map { ($0 as NSString).lastPathComponent })
+                ?? wid
+            items.append(Candidate(isTerminal: false, id: wid, label: label, urgent: true, lastAt: lastAct))
+        }
+
+        let ordered = items.sorted {
+            if $0.urgent != $1.urgent { return $0.urgent && !$1.urgent }
+            return $0.lastAt > $1.lastAt
+        }
+        guard !ordered.isEmpty else { return nil }
+
+        var picked = ordered.first { !fallbackVisitedIDs.contains($0.id) }
+        if picked == nil {
+            fallbackVisitedIDs.removeAll()
+            picked = ordered.first
+        }
+        guard let target = picked else { return nil }
+        fallbackVisitedIDs.insert(target.id)
+        return (target.isTerminal, target.id, target.label)
+    }
+
+    private func handleJevVoiceCommand() {
+        if let openPanel = onJevCommandPanel {
+            DispatchQueue.main.async {
+                openPanel()
+            }
+            return
+        }
+        log("JEV 浮窗未挂载，已触发本地提示")
+        DispatchQueue.main.async { [weak self] in
+            self?.onToast?("JEV 语音指令")
         }
     }
 }
