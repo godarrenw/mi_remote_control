@@ -378,7 +378,7 @@ def prune_candidates(
                 t_title = (t.get("title") or "").strip()
                 t_label = t_title if (t_title and t_title not in ("agy", "~")) else f"{Path_name(t.get('worktreePath', ''))} · {agent_id or t_title or 'terminal'}"
                 kw = _keyword_score(query, [t_label, t_title, agent_id, preview])
-                if kw < 3:
+                if kw < 3 and not t.get("inLayout"):
                     continue
                 last_act = int(t.get("lastOutputAt") or 0)
                 age_hours = (now_ms - last_act) / 3_600_000.0 if last_act > 0 else 9999.0
@@ -626,7 +626,7 @@ def _probe_orca_target(
     questions = {
         "target": {
             "type": "choice",
-            "instructions": f"用户指令为「{query}」（参考意图：{intent_hint}）。请从候选中选出最匹配的目标 ID。",
+            "instructions": f"用户指令为「{query}」（参考意图：{intent_hint}）。请从候选中选出最匹配的目标 ID；若具体的 terminal 标签页标题/终端内容直接对应当前任务（如 VPS/节点/VPN/特定调试），优先选具体的 terminal 而非宽泛的父 worktree。",
             "criteria": criteria,
         },
         "confidence": {
@@ -968,13 +968,15 @@ def tier1_fast_path(
         return None
 
     cleaned_q = re.sub(r"^(?:然后|那|再|请?帮我|麻烦|我想|我要|给我)\s*", "", q_lower).strip(" 。，！？")
+    cleaned_q = re.sub(r"^切换给\s*(?=切换到|切到|跳到|打开|切换)", "", cleaned_q).strip(" 。，！？")
     cleaned_q = re.sub(r"^(?:请?帮我|麻烦|我想|我要|给我)\s*", "", cleaned_q).strip(" 。，！？")
     wants_chat_or_bot = bool(re.search(r"(?:聊天|对话|agent|bot|机器人)", cleaned_q))
-    cleaned_q = re.sub(r"(?:(?:的|这个|那个|一个|\s)*(?:聊天|对话|写作|工作区|窗口|页面)(?:里面|里|中)?)+$", "", cleaned_q).strip(" 。，！？")
+    cleaned_q = re.sub(r"(?:(?:的|这个|那个|一个|\s)*(?:聊天|对话|写作|工作区|窗口|页面|位置)(?:里面|里|中)?)+$", "", cleaned_q).strip(" 。，！？")
     for prefix in ("切换到", "切到", "跳到", "去看一下", "看看", "恢复一下", "恢复", "打开", "切换", "switch to ", "open "):
         if cleaned_q.startswith(prefix):
-            name_part = cleaned_q[len(prefix) :].strip().lstrip("这个那个最近 ").strip()
-            name_part = re.sub(r"^(?:最近(?:一次)?(?:搞|做)?的?(?:这个|那个)?)", "", name_part).strip()
+            name_part = cleaned_q[len(prefix) :].strip().lstrip("这个那个最近你的我的 ").strip()
+            name_part = re.sub(r"^(?:最近(?:一次)?(?:搞|做)?的?(?:这个|那个|你的|我的)?)", "", name_part).strip()
+            name_part = re.sub(r"^(?:你的|我的)\s*", "", name_part).strip()
             name_part = re.sub(r"的$", "", name_part).strip()
             if not name_part or "，" in name_part or "," in name_part:
                 continue
@@ -1124,7 +1126,7 @@ _ASR_REPLACEMENTS: tuple[tuple[re.Pattern[str], str], ...] = (
     (re.compile(r"\b(?:okta|orka|auca|orcar|okr|oca)\b|奥卡|欧卡|偶卡|欧克|优克", re.IGNORECASE), "orca"),
     (re.compile(r"\b(?:near\s*remote|me\s*remote|my\s*remote|mi\s*remote|mirror\s*mode|mini\s*mod|mini\s*mode)\b|小米遥控器?|米遥控器?", re.IGNORECASE), "miremote"),
     (re.compile(r"\b(?:p\s*ka|peeka|pica)\b|皮卡|批卡", re.IGNORECASE), "pika"),
-    (re.compile(r"\b(?:gpt[-\s]*asian|g[-\s]*stamp|g[-\s]*sam|gsam)\b", re.IGNORECASE), "gestamp"),
+    (re.compile(r"\b(?:gpt[-\s]*asian|g[-\s]*stamp|g[-\s]*sam|gsam|jstime|jstem|gestam)\b", re.IGNORECASE), "gestamp"),
     (re.compile(r"\b(?:code\s*x|codexx)\b|扣的死|考德克斯", re.IGNORECASE), "codex"),
     (re.compile(r"\b(?:open\s+code)\b|欧朋扣", re.IGNORECASE), "opencode"),
     (re.compile(r"\b(?:anti\s+gravity|adversity)\b|反重力", re.IGNORECASE), "antigravity"),

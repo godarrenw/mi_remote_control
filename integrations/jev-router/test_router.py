@@ -821,6 +821,24 @@ class TestTraceRegressions(unittest.TestCase):
         self.assertEqual(res["target"]["kind"], "terminal")
         self.assertEqual(res["target_id"], "term_open_mi")
 
+    def test_jstime_stuttered_prefix_hits_gestamp_tier1(self):
+        state = {
+            "worktrees": [],
+            "terminals": [],
+            "projects": [],
+            "bots": [
+                {
+                    "id": "bot-gs",
+                    "name": "Gestamp Agent",
+                    "specialty": "中西卡",
+                    "chats": [{"id": "chat-gs-home", "title": "Home", "home": True, "lastActivityAt": 1000}],
+                }
+            ],
+        }
+        res = route_query("切换给切换到你的 jstime agent。", state, {})
+        self.assertEqual(res["tier"], 1)
+        self.assertEqual(res["target_id"], "chat-gs-home")
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
