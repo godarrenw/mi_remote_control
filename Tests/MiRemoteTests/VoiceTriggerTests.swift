@@ -297,7 +297,24 @@ struct VoiceTriggerTests {
         #expect(endSleeps == [25_000, 80_000, 25_000])
         #expect(endOutcome == .rejected(.emitFailedWithKeyDown, restoreIME: true))
         #expect(endRestores == 1)
-        #expect(endMachine.end(keepTapOpen: false) == .emitAndRestore(.init(config: doubleCfg, emission: .keyUp)))
+        var endReleasePosts: [Bool] = []
+        let endDecision = VoiceTriggerExecutor.runEnd(
+            machine: &endMachine,
+            keepTapOpen: false,
+            emit: { emission, cfg in
+                VoiceTriggerExecutor.emit(
+                    emission,
+                    config: cfg,
+                    post: { down, _ in endReleasePosts.append(down); return true },
+                    sleep: { _ in }
+                )
+            },
+            restoreIME: { _ in endRestores += 1 },
+            scheduleIMERestore: {}
+        )
+        #expect(endDecision == .completed)
+        #expect(endReleasePosts == [false])
+        #expect(endMachine.isIdle)
         #expect(endMachine.end(keepTapOpen: false) == .none)
         #expect(endMachine.shutdown() == nil)
 
@@ -479,6 +496,99 @@ struct VoiceTriggerTests {
         #expect(holdFailMachine.shutdown() == nil)
     }
 
+    @Test func failedPendingReleaseRetainsKeyUpWithoutRepressingKeyDown() {
+        var machine = VoiceTriggerStateMachine()
+        var beginPosts: [Bool] = []
+        var beginSleeps: [useconds_t] = []
+        var restoreCalls = 0
+        let outcome = runBeginWithPostResults(
+            machine: &machine,
+            config: doubleCfg,
+            postResults: [true, true, true, false],
+            posts: &beginPosts,
+            sleeps: &beginSleeps,
+            restoreCalls: &restoreCalls
+        )
+        #expect(outcome == .rejected(.emitFailedWithKeyDown, restoreIME: true))
+        #expect(!machine.isIdle)
+
+        // 首次补松失败时，必须保留 .pendingRelease(doubleCfg)，供后续 STOP 或退出重试，且不得重发 keyDown。
+        var firstEndPosts: [Bool] = []
+        VoiceTriggerExecutor.runEnd(
+            machine: &machine,
+            keepTapOpen: false,
+            emit: { emission, cfg in
+                VoiceTriggerExecutor.emit(
+                    emission,
+                    config: cfg,
+                    post: { down, _ in firstEndPosts.append(down); return false },
+                    sleep: { _ in }
+                )
+            },
+            restoreIME: { _ in restoreCalls += 1 },
+            scheduleIMERestore: {}
+        )
+        #expect(firstEndPosts == [false])
+        #expect(!machine.isIdle)
+
+        // 再次调用 end（或 shutdown）成功释放后，才清除待释放状态。
+        var secondEndPosts: [Bool] = []
+        VoiceTriggerExecutor.runEnd(
+            machine: &machine,
+            keepTapOpen: false,
+            emit: { emission, cfg in
+                VoiceTriggerExecutor.emit(
+                    emission,
+                    config: cfg,
+                    post: { down, _ in secondEndPosts.append(down); return true },
+                    sleep: { _ in }
+                )
+            },
+            restoreIME: { _ in restoreCalls += 1 },
+            scheduleIMERestore: {}
+        )
+        #expect(secondEndPosts == [false])
+        #expect(machine.isIdle)
+        #expect(machine.end(keepTapOpen: false) == .none)
+        #expect(machine.shutdown() == nil)
+
+        // emitOnly（tap stop 失败补松）同样在失败时保留待释放按键，供 shutdown 清理且不恢复 IME。
+        var tapMachine = VoiceTriggerStateMachine()
+        var tapBeginPosts: [Bool] = []
+        var tapBeginSleeps: [useconds_t] = []
+        var tapRestores = 0
+        let tapOutcome = runBeginWithPostResults(
+            machine: &tapMachine,
+            config: tapDoubaoCfg,
+            isTapStop: true,
+            postResults: [true, false],
+            posts: &tapBeginPosts,
+            sleeps: &tapBeginSleeps,
+            restoreCalls: &tapRestores
+        )
+        #expect(tapOutcome == .rejected(.emitFailedWithKeyDown, restoreIME: false))
+        var emitOnlyPosts: [Bool] = []
+        var scheduleRestoreCalls = 0
+        VoiceTriggerExecutor.runEnd(
+            machine: &tapMachine,
+            keepTapOpen: true,
+            emit: { emission, cfg in
+                VoiceTriggerExecutor.emit(
+                    emission,
+                    config: cfg,
+                    post: { down, _ in emitOnlyPosts.append(down); return false },
+                    sleep: { _ in }
+                )
+            },
+            restoreIME: { _ in tapRestores += 1 },
+            scheduleIMERestore: { scheduleRestoreCalls += 1 }
+        )
+        #expect(emitOnlyPosts == [false])
+        #expect(tapRestores == 0)
+        #expect(scheduleRestoreCalls == 0)
+        #expect(tapMachine.shutdown() == .init(config: tapDoubaoCfg, emission: .keyUp))
+    }
+
     @Test func jevPanelVoiceSessionTapSubmitSendsClosingTapToStartedContext() {
         var session = JevPanelVoiceSession()
         let startedCtx = VoiceTriggerContext(processID: 101, config: tapDoubaoCfg)
@@ -492,7 +602,7 @@ struct VoiceTriggerTests {
         #expect(session.stop() == .beginStopTap(startedCtx, token: 2))
         #expect(!session.isActive)
         #expect(session.stop() == .waitForPendingStop)
-        #expect(session.complete(token: 2, result: .emitted) == .finishStop(endKeepTapOpen: false))
+        #expect(session.complete(token: 2, result: .emitted) == .finishStop(.end(keepTapOpen: false)))
         #expect(session.stop() == .none)
 
         // hold 和 double 仍保持原有 end(keepTapOpen: false) 收尾。
@@ -508,27 +618,63 @@ struct VoiceTriggerTests {
     @Test func jevPanelVoiceSessionTapFastStopAndPartialFailureHandling() {
         var session = JevPanelVoiceSession()
         let tapCtx = VoiceTriggerContext(processID: 101, config: tapDoubaoCfg)
+        let tapNoIMECtx = VoiceTriggerContext(processID: 101, config: tapCfg)
 
-        // tap 开始仍在发键时立刻提交/关闭：等开始成功后自动补发结束单击。
+        // tap 开始仍在发键时立刻提交/关闭：等开始成功后自动补发结束单击；若部分失败则立即补松。
         #expect(session.start(tapCtx) == .begin(tapCtx, token: 1))
         #expect(session.stop() == .waitForPendingStart)
         #expect(!session.isActive)
         #expect(session.complete(token: 1, result: .emitted) == .beginStopTap(tapCtx, token: 2))
-        #expect(session.complete(token: 2, result: .failedWithKeyDown) == .finishStop(endKeepTapOpen: true))
+        #expect(session.complete(token: 2, result: .failedWithKeyDown) == .finishStop(.end(keepTapOpen: false)))
+
+        // 结束单击被拒发（如前台切换）：安排恢复切换过的输入法，且不向新前台补发单击。
+        #expect(session.start(tapCtx) == .begin(tapCtx, token: 3))
+        #expect(session.complete(token: 3, result: .emitted) == .end(keepTapOpen: true))
+        #expect(session.stop() == .beginStopTap(tapCtx, token: 4))
+        #expect(session.complete(token: 4, result: .rejected) == .finishStop(.restoreIME(tapDoubaoCfg)))
+
+        // 无输入法切换的 tap 结束单击被拒发：无需恢复输入法。
+        #expect(session.start(tapNoIMECtx) == .begin(tapNoIMECtx, token: 5))
+        #expect(session.complete(token: 5, result: .emitted) == .end(keepTapOpen: true))
+        #expect(session.stop() == .beginStopTap(tapNoIMECtx, token: 6))
+        #expect(session.complete(token: 6, result: .rejected) == .finishStop(.none))
 
         // tap 开始直接拒发 + stopPending：直接结束且不补发多余 end。
-        #expect(session.start(tapCtx) == .begin(tapCtx, token: 3))
+        #expect(session.start(tapCtx) == .begin(tapCtx, token: 7))
         #expect(session.stop() == .waitForPendingStart)
-        #expect(session.complete(token: 3, result: .rejected) == .finishStop(endKeepTapOpen: nil))
+        #expect(session.complete(token: 7, result: .rejected) == .finishStop(.none))
 
         // tap 开始按下成功但抬起失败 + stopPending：补发 end(keepTapOpen: false) 释放按键并收尾。
-        #expect(session.start(tapCtx) == .begin(tapCtx, token: 4))
+        #expect(session.start(tapCtx) == .begin(tapCtx, token: 8))
         #expect(session.stop() == .waitForPendingStart)
-        #expect(session.complete(token: 4, result: .failedWithKeyDown) == .finishStop(endKeepTapOpen: false))
+        #expect(session.complete(token: 8, result: .failedWithKeyDown) == .finishStop(.end(keepTapOpen: false)))
 
         // 非 pending 下部分失败：同样需要 end(keepTapOpen: false) 释放。
-        #expect(session.start(tapCtx) == .begin(tapCtx, token: 5))
-        #expect(session.complete(token: 5, result: .failedWithKeyDown) == .end(keepTapOpen: false))
+        #expect(session.start(tapCtx) == .begin(tapCtx, token: 9))
+        #expect(session.complete(token: 9, result: .failedWithKeyDown) == .end(keepTapOpen: false))
         #expect(!session.isActive)
+    }
+
+    @Test func jevSubmitPollGateInvalidatesPollingImmediatelyOnClose() {
+        var gate = JevSubmitPollGate()
+        gate.resetForOpen()
+
+        let token1 = gate.beginSubmit()
+        #expect(token1 != nil)
+        #expect(token1.map { gate.isValid($0) } == true)
+
+        // 关闭流程即使仍等待结束单击（面板尚可见），也要立刻作废文本轮询并阻止再次提交。
+        gate.beginClose()
+        #expect(token1.map { gate.isValid($0) } == false)
+        #expect(gate.beginSubmit() == nil)
+
+        // 重新打开后恢复轮询令牌，且旧令牌保持失效；新提交会作废上一轮轮询。
+        gate.resetForOpen()
+        let token2 = gate.beginSubmit()
+        let token3 = gate.beginSubmit()
+        #expect(token2 != nil && token3 != nil && token2 != token3)
+        #expect(token1.map { gate.isValid($0) } == false)
+        #expect(token2.map { gate.isValid($0) } == false)
+        #expect(token3.map { gate.isValid($0) } == true)
     }
 }

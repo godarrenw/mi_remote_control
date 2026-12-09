@@ -54,6 +54,36 @@ final class JevCommandModel: ObservableObject {
     }
 }
 
+/// 隔离提交前的文本轮询代次：开始关闭/重开/新提交时立即失效，阻止取消后仍发送路由请求。
+struct JevSubmitPollGate {
+    private var generation: UInt64 = 0
+    private var closing = false
+
+    mutating func resetForOpen() {
+        closing = false
+        generation &+= 1
+    }
+
+    mutating func beginSubmit() -> UInt64? {
+        guard !closing else { return nil }
+        generation &+= 1
+        return generation
+    }
+
+    mutating func beginClose() {
+        closing = true
+        generation &+= 1
+    }
+
+    mutating func invalidate() {
+        generation &+= 1
+    }
+
+    func isValid(_ token: UInt64) -> Bool {
+        !closing && generation == token
+    }
+}
+
 /// 管理 JEV 面板单次自动收音的触发状态：
 /// hold/double 沿用 begin + end(keepTapOpen: false)；
 /// tap 锁存发起时的快捷键与进程，在提交或关闭时用同一快捷键向原进程发结束单击。
@@ -71,11 +101,17 @@ struct JevPanelVoiceSession {
         case waitForPendingStop
     }
 
+    enum StopCleanup: Equatable {
+        case none
+        case end(keepTapOpen: Bool)
+        case restoreIME(VoiceTriggerConfig)
+    }
+
     enum CompletionAction: Equatable {
         case none
         case end(keepTapOpen: Bool)
         case beginStopTap(VoiceTriggerContext, token: UInt64)
-        case finishStop(endKeepTapOpen: Bool?)
+        case finishStop(StopCleanup)
     }
 
     private enum Phase: Equatable {
@@ -83,7 +119,7 @@ struct JevPanelVoiceSession {
         case nonTap(VoiceTriggerConfig)
         case startingTap(context: VoiceTriggerContext, token: UInt64, stopPending: Bool)
         case activeTap(context: VoiceTriggerContext)
-        case stoppingTap(token: UInt64)
+        case stoppingTap(config: VoiceTriggerConfig, token: UInt64)
     }
 
     private var phase: Phase = .idle
@@ -129,7 +165,7 @@ struct JevPanelVoiceSession {
         case .activeTap(let context):
             nextToken &+= 1
             let token = nextToken
-            phase = .stoppingTap(token: token)
+            phase = .stoppingTap(config: context.config, token: token)
             return .beginStopTap(context, token: token)
         case .stoppingTap:
             return .waitForPendingStop
@@ -144,27 +180,28 @@ struct JevPanelVoiceSession {
                 if stopPending {
                     nextToken &+= 1
                     let stopToken = nextToken
-                    phase = .stoppingTap(token: stopToken)
+                    phase = .stoppingTap(config: context.config, token: stopToken)
                     return .beginStopTap(context, token: stopToken)
                 }
                 phase = .activeTap(context: context)
                 return .end(keepTapOpen: true)
             case .rejected:
                 phase = .idle
-                return stopPending ? .finishStop(endKeepTapOpen: nil) : .none
+                return stopPending ? .finishStop(.none) : .none
             case .failedWithKeyDown:
                 phase = .idle
-                return stopPending ? .finishStop(endKeepTapOpen: false) : .end(keepTapOpen: false)
+                return stopPending ? .finishStop(.end(keepTapOpen: false)) : .end(keepTapOpen: false)
             }
-        case .stoppingTap(let expected) where expected == token:
+        case .stoppingTap(let config, let expected) where expected == token:
             phase = .idle
             switch result {
             case .emitted:
-                return .finishStop(endKeepTapOpen: false)
+                return .finishStop(.end(keepTapOpen: false))
             case .rejected:
-                return .finishStop(endKeepTapOpen: nil)
+                // 放弃会话且不向当前前景 App 补发单击时，仍需安排恢复切换过的输入法。
+                return .finishStop(config.imeBundlePrefix != nil ? .restoreIME(config) : .none)
             case .failedWithKeyDown:
-                return .finishStop(endKeepTapOpen: true)
+                return .finishStop(.end(keepTapOpen: false))
             }
         default:
             return .none
@@ -181,6 +218,7 @@ final class JevCommandPanelController {
     private var dismissWork: DispatchWorkItem?
     private var keyMonitor: Any?
     private var voiceSession = JevPanelVoiceSession()
+    private var submitPollGate = JevSubmitPollGate()
     private var panelOpenGeneration: UInt64 = 0
     private var pendingClose: (openGeneration: UInt64, restorePreviousApp: Bool, onClosed: (() -> Void)?)?
     private var previousApp: NSRunningApplication?
@@ -200,6 +238,7 @@ final class JevCommandPanelController {
         dismissWork = nil
         requestGeneration &+= 1
         panelOpenGeneration &+= 1
+        submitPollGate.resetForOpen()
         pendingClose = nil
         let openGen = panelOpenGeneration
         model.resetForOpen()
@@ -280,6 +319,7 @@ final class JevCommandPanelController {
     }
 
     func close(restorePreviousApp: Bool = true, onClosed: (() -> Void)? = nil) {
+        submitPollGate.beginClose()
         dismissWork?.cancel()
         dismissWork = nil
         requestGeneration &+= 1
@@ -442,9 +482,14 @@ final class JevCommandPanelController {
             VoiceTrigger.end(keepTapOpen: keepTapOpen)
         case .beginStopTap(let context, let stopToken):
             dispatchVoiceBegin(context: context, isTapStop: true, token: stopToken)
-        case .finishStop(let endKeepTapOpen):
-            if let endKeepTapOpen {
-                VoiceTrigger.end(keepTapOpen: endKeepTapOpen)
+        case .finishStop(let cleanup):
+            switch cleanup {
+            case .none:
+                break
+            case .end(let keepTapOpen):
+                VoiceTrigger.end(keepTapOpen: keepTapOpen)
+            case .restoreIME(let config):
+                VoiceTrigger.scheduleRestoreIME(for: config)
             }
             if let close = pendingClose, close.openGeneration == panelOpenGeneration {
                 finishClose(restorePreviousApp: close.restorePreviousApp, onClosed: close.onClosed)
@@ -453,20 +498,30 @@ final class JevCommandPanelController {
     }
 
     private func submitCurrent(confirm: Bool) {
+        guard let pollToken = submitPollGate.beginSubmit() else { return }
         stopAutoVoiceForSubmit()
         dismissWork?.cancel()
         model.stageText = "正在等待语音上屏…"
-        waitForCommittedTextAndRoute(confirm: confirm, attempt: 0, lastText: model.query, stableTicks: 0)
+        waitForCommittedTextAndRoute(
+            confirm: confirm,
+            attempt: 0,
+            lastText: model.query,
+            stableTicks: 0,
+            pollToken: pollToken
+        )
     }
 
     /// 豆包输入法在松开触发键后通常需要 250~1500ms 才把最终文本提交到 TextField；
     /// 检测 NSTextInputClient.hasMarkedText() 只要输入法仍在整理/组合中就持续续命（最多 6s），
     /// 避免过早判空关窗导致晚到的文字串入背后窗口。
-    private func waitForCommittedTextAndRoute(confirm: Bool, attempt: Int, lastText: String, stableTicks: Int) {
+    private func waitForCommittedTextAndRoute(confirm: Bool, attempt: Int, lastText: String, stableTicks: Int, pollToken: UInt64) {
+        guard submitPollGate.isValid(pollToken), panel?.isVisible == true else { return }
         let isComposing = (NSApp.keyWindow?.firstResponder as? NSTextInputClient)?.hasMarkedText() ?? false
         let current = model.query.trimmingCharacters(in: .whitespacesAndNewlines)
         let nextStable = (!isComposing && !current.isEmpty && current == lastText) ? (stableTicks + 1) : 0
         if (!isComposing && !current.isEmpty && nextStable >= 2) || (!current.isEmpty && attempt >= 45) {
+            guard submitPollGate.isValid(pollToken) else { return }
+            submitPollGate.invalidate()
             model.phase = .routing
             model.stageText = "正在并发判决：DeepSeek / Gemini / OpenCode…"
             model.candidates = []
@@ -488,17 +543,22 @@ final class JevCommandPanelController {
             return
         }
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) { [weak self] in
-            guard let self, self.panel?.isVisible == true, self.model.phase == .idle else { return }
+            guard let self,
+                  self.submitPollGate.isValid(pollToken),
+                  self.panel?.isVisible == true,
+                  self.model.phase == .idle else { return }
             self.waitForCommittedTextAndRoute(
                 confirm: confirm,
                 attempt: attempt + 1,
                 lastText: current,
-                stableTicks: nextStable
+                stableTicks: nextStable,
+                pollToken: pollToken
             )
         }
     }
 
     private func executeCandidate(_ cand: JevCandidate) {
+        submitPollGate.invalidate()
         dismissWork?.cancel()
         model.phase = .routing
         model.stageText = "正在切换到 \(cand.label)…"

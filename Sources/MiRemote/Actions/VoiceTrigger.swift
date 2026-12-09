@@ -232,6 +232,8 @@ struct VoiceTriggerStateMachine {
 
     private var session: Session?
 
+    var isIdle: Bool { session == nil }
+
     mutating func begin(config: VoiceTriggerConfig) -> BeginResult {
         if case .active(let activeConfig) = session, activeConfig == config, config.mode != .tap {
             return BeginResult(cleanupBeforeStart: nil, emission: .none)
@@ -257,7 +259,7 @@ struct VoiceTriggerStateMachine {
         guard let session else { return .none }
         switch session {
         case .pendingRelease(let config):
-            self.session = nil
+            // 仅在抬起事件成功发送后再清除，避免补松失败时丢失待释放按键。
             if config.mode == .tap && keepTapOpen {
                 return .emitOnly(Action(config: config, emission: .keyUp))
             }
@@ -273,6 +275,28 @@ struct VoiceTriggerStateMachine {
                 self.session = nil
                 return .emitAndRestore(Action(config: config, emission: .tap))
             }
+        }
+    }
+
+    /// 释放/收尾发键完成后的状态收敛：
+    /// `.keyUp` 仅在发送成功时清除 `.pendingRelease`，失败则保留原配置待后续重试；
+    /// `.tap` 若按下成功但抬起失败，转为 `.pendingRelease` 避免卡键。
+    mutating func finishReleaseEmission(_ action: Action, result: VoiceTriggerExecutor.EmitResult) {
+        switch action.emission {
+        case .keyUp:
+            if result == .succeeded {
+                if case .pendingRelease(let config) = session, config == action.config {
+                    session = nil
+                }
+            } else {
+                session = .pendingRelease(action.config)
+            }
+        case .tap:
+            if result == .failedWithKeyDown {
+                session = .pendingRelease(action.config)
+            }
+        case .none, .keyDown, .doubleTap:
+            break
         }
     }
 
@@ -316,6 +340,39 @@ struct VoiceTriggerExecutor {
         case skipped
         case emitted(VoiceTriggerStateMachine.Emission)
         case rejected(Rejection, restoreIME: Bool)
+    }
+
+    enum EndOutcome: Equatable {
+        case scheduleHoldRelease
+        case completed
+    }
+
+    @discardableResult
+    static func runEnd(
+        machine: inout VoiceTriggerStateMachine,
+        keepTapOpen: Bool,
+        emit: (VoiceTriggerStateMachine.Emission, VoiceTriggerConfig) -> EmitResult,
+        restoreIME: (VoiceTriggerConfig) -> Void,
+        scheduleIMERestore: () -> Void
+    ) -> EndOutcome {
+        switch machine.end(keepTapOpen: keepTapOpen) {
+        case .scheduleHoldRelease:
+            return .scheduleHoldRelease
+        case .emitAndRestore(let action):
+            let result = emit(action.emission, action.config)
+            machine.finishReleaseEmission(action, result: result)
+            restoreIME(action.config)
+            return .completed
+        case .emitOnly(let action):
+            let result = emit(action.emission, action.config)
+            machine.finishReleaseEmission(action, result: result)
+            return .completed
+        case .restoreOnly:
+            scheduleIMERestore()
+            return .completed
+        case .none:
+            return .completed
+        }
     }
 
     static func emit(
@@ -548,28 +605,34 @@ enum VoiceTrigger {
     /// 遥控器语音键松开
     static func end(keepTapOpen: Bool) {
         queue.async {
-            switch machine.end(keepTapOpen: keepTapOpen) {
-            case .scheduleHoldRelease:
+            if VoiceTriggerExecutor.runEnd(
+                machine: &machine,
+                keepTapOpen: keepTapOpen,
+                emit: emit,
+                restoreIME: restoreIMEIfNeeded,
+                scheduleIMERestore: scheduleIMERestore
+            ) == .scheduleHoldRelease {
                 let heldMs = (DispatchTime.now().uptimeNanoseconds - downAtNs) / 1_000_000
                 let extraForMinHold = heldMs >= minHoldMs ? 0 : Int(minHoldMs - heldMs)
                 let wait = max(extraForMinHold, releaseDebounceMs)
                 let work = DispatchWorkItem {
                     guard let action = machine.completeHoldRelease() else { return }
-                    emit(action.emission, config: action.config)
+                    let result = emit(action.emission, config: action.config)
+                    machine.finishReleaseEmission(action, result: result)
                     restoreIMEIfNeeded(action.config)
                 }
                 releaseWork = work
                 queue.asyncAfter(deadline: .now() + .milliseconds(wait), execute: work)
-            case .emitAndRestore(let action):
-                emit(action.emission, config: action.config)
-                restoreIMEIfNeeded(action.config)
-            case .emitOnly(let action):
-                emit(action.emission, config: action.config)
-            case .restoreOnly:
-                scheduleIMERestore()
-            case .none:
-                break
             }
+        }
+    }
+
+    /// 放弃 tap 会话（如结束键因前台变化被拒发）时，仅在无活跃/待释放会话时安排恢复输入法，不补发按键。
+    static func scheduleRestoreIME(for config: VoiceTriggerConfig) {
+        guard config.imeBundlePrefix != nil else { return }
+        queue.async {
+            guard machine.isIdle else { return }
+            scheduleIMERestore()
         }
     }
 
@@ -616,7 +679,8 @@ enum VoiceTrigger {
         releaseWork = nil
 
         if let action = machine.shutdown() {
-            emit(action.emission, config: action.config)
+            let result = emit(action.emission, config: action.config)
+            machine.finishReleaseEmission(action, result: result)
         }
         let source = savedInputSource
         savedInputSource = nil
