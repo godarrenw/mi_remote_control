@@ -22,7 +22,7 @@ private final class VoiceSessionHarness: PCMSink {
     var pcmWrites = 0
     var pcmAborts = 0
     var deferBegin = false
-    var pendingBegins: [(request: VoiceTriggerRequest, done: (Bool) -> Void)] = []
+    var pendingBegins: [(request: VoiceTriggerRequest, done: (VoiceTriggerBeginResult) -> Void)] = []
     var shutdownSleeps: [useconds_t] = []
     var restoreReadSequence: [UInt32?]?
 
@@ -49,15 +49,15 @@ private final class VoiceSessionHarness: PCMSink {
                         return
                     }
                     guard request.isValid() else {
-                        done(false)
+                        done(.rejected)
                         return
                     }
                     if request.context.config.mode == .tap && request.currentProcess() != request.context.processID {
-                        done(false)
+                        done(.rejected)
                         return
                     }
                     presses.append(request.context.config)
-                    done(true)
+                    done(.emitted)
                 },
                 end: { [unowned self] in releases.append($0) },
                 cancel: { [unowned self] in cancellations += 1 },
@@ -71,19 +71,27 @@ private final class VoiceSessionHarness: PCMSink {
         return voice
     }
 
-    func flushNextBegin(on voice: VoiceBridgeApp) {
+    func flushNextBegin(on voice: VoiceBridgeApp, result: VoiceTriggerBeginResult? = nil) {
         guard !pendingBegins.isEmpty else { return }
         let next = pendingBegins.removeFirst()
+        if let result {
+            if result == .emitted {
+                presses.append(next.request.context.config)
+            }
+            next.done(result)
+            voice.queue.sync {}
+            return
+        }
         guard next.request.isValid() else {
-            next.done(false)
+            next.done(.rejected)
             voice.queue.sync {}
             return
         }
         if next.request.context.config.mode == .tap && next.request.currentProcess() != next.request.context.processID {
-            next.done(false)
+            next.done(.rejected)
         } else {
             presses.append(next.request.context.config)
-            next.done(true)
+            next.done(.emitted)
         }
         voice.queue.sync {}
     }
@@ -232,12 +240,12 @@ struct VoiceSessionTests {
     @Test func tapDebouncePreservesLatch() {
         var tap = TapVoiceSession()
         #expect(tap.press(appA, nowNs: 0) == .startTap(tapA, token: 1))
-        #expect(tap.confirm(token: 1, emitted: true) == .started)
+        #expect(tap.confirm(token: 1, result: .emitted) == .started)
         #expect(tap.press(appA, nowNs: 249_000_000) == .ignored)
         #expect(tap.isOpen)
         #expect(tap.press(appA, nowNs: 250_000_000) == .stopTap(tapA, token: 2))
         #expect(tap.press(appA, nowNs: 300_000_000) == .ignored)
-        #expect(tap.confirm(token: 2, emitted: true) == .stopped)
+        #expect(tap.confirm(token: 2, result: .emitted) == .stopped)
         #expect(!tap.isOpen)
     }
 
@@ -433,7 +441,7 @@ struct VoiceSessionTests {
         let inFlight = harness.pendingBegins.removeFirst()
         voice.queue.sync { voice.atvvDisconnected(error: nil) }
         #expect(!inFlight.request.isValid())
-        inFlight.done(true)
+        inFlight.done(.emitted)
         voice.queue.sync {}
 
         #expect(harness.releases.isEmpty)
@@ -528,6 +536,89 @@ struct VoiceSessionTests {
         harness.flushNextBegin(on: voice)
 
         harness.run(.milliseconds(1_200), on: voice)
+        #expect(harness.inputChanges == [2, 1])
+    }
+
+    @Test func startTapPartialFailureReleasesKeyWhenStopArrivesBeforeCompletion() {
+        let harness = VoiceSessionHarness()
+        let voice = harness.makeBridge()
+        harness.deferBegin = true
+
+        harness.press(voice, release: true)
+        #expect(harness.releases.isEmpty)
+
+        harness.flushNextBegin(on: voice, result: .failedWithKeyDown)
+        #expect(harness.releases == [false])
+        #expect(harness.device == 1)
+        #expect(harness.inputChanges == [2, 1])
+        #expect(!harness.scheduled.contains { $0.0 == .seconds(TapVoiceSession.timeoutSeconds) })
+
+        harness.deferBegin = false
+        harness.press(voice)
+        #expect(harness.presses == [tapA])
+        #expect(harness.device == 2)
+    }
+
+    @Test func startTapPartialFailureReleasesKeyOnceWhenStopArrivesAfterCompletion() {
+        let harness = VoiceSessionHarness()
+        let voice = harness.makeBridge()
+        harness.deferBegin = true
+
+        harness.press(voice, release: false)
+        harness.flushNextBegin(on: voice, result: .failedWithKeyDown)
+        #expect(harness.releases == [false])
+        #expect(harness.pcmAborts == 1)
+        #expect(harness.device == 1)
+
+        voice.queue.sync { voice.atvvVoiceStopped() }
+        #expect(harness.releases == [false])
+        #expect(harness.presses.isEmpty)
+    }
+
+    @Test func stopTapPartialFailureReleasesKeyWhilePreservingSessionWhenStopArrivesBeforeCompletion() {
+        let harness = VoiceSessionHarness()
+        let voice = harness.makeBridge()
+        harness.press(voice)
+        #expect(harness.releases == [true])
+
+        harness.deferBegin = true
+        harness.press(voice, release: true)
+        #expect(harness.releases == [true])
+
+        harness.flushNextBegin(on: voice, result: .failedWithKeyDown)
+        #expect(harness.releases == [true, true])
+        #expect(harness.device == 2)
+        #expect(!harness.scheduled.contains { $0.0 == .milliseconds(1_200) })
+        #expect(harness.scheduled.contains { $0.0 == .seconds(TapVoiceSession.timeoutSeconds) })
+
+        harness.deferBegin = false
+        harness.context = VoiceTriggerContext(processID: appA.processID, config: tapB)
+        harness.press(voice)
+        harness.run(.milliseconds(1_200), on: voice)
+        #expect(harness.presses == [tapA, tapA])
+        #expect(harness.inputChanges == [2, 1])
+    }
+
+    @Test func stopTapPartialFailureReleasesKeyOnceWhilePreservingSessionWhenStopArrivesAfterCompletion() {
+        let harness = VoiceSessionHarness()
+        let voice = harness.makeBridge()
+        harness.press(voice)
+        #expect(harness.releases == [true])
+
+        harness.deferBegin = true
+        harness.press(voice, release: false)
+        harness.flushNextBegin(on: voice, result: .failedWithKeyDown)
+        #expect(harness.releases == [true, true])
+
+        voice.queue.sync { voice.atvvVoiceStopped() }
+        #expect(harness.releases == [true, true])
+        #expect(harness.device == 2)
+        #expect(!harness.scheduled.contains { $0.0 == .milliseconds(1_200) })
+
+        harness.deferBegin = false
+        harness.press(voice)
+        harness.run(.milliseconds(1_200), on: voice)
+        #expect(harness.presses == [tapA, tapA])
         #expect(harness.inputChanges == [2, 1])
     }
 }

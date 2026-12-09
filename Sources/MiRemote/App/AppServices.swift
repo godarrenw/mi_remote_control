@@ -426,7 +426,7 @@ final class VoiceBridgeApp: ATVVBridgeDelegate {
     struct VoiceIO {
         var engageMic: (String) -> Bool = DefaultInput.engage
         var restoreMic: () -> Bool = DefaultInput.restore
-        var begin: (VoiceTriggerRequest, @escaping (Bool) -> Void) -> Void = VoiceTrigger.begin
+        var begin: (VoiceTriggerRequest, @escaping (VoiceTriggerBeginResult) -> Void) -> Void = VoiceTrigger.begin
         var end: (Bool) -> Void = VoiceTrigger.end
         var cancel: () -> Void = VoiceTrigger.cancel
         var shutdown: () -> Void = VoiceTrigger.shutdown
@@ -683,16 +683,16 @@ final class VoiceBridgeApp: ATVVBridgeDelegate {
         let pressSessionID = sessionID
         tapRequestGate.activate(token)
         beginTrigger(config, processID: processID, isTapStop: isStop,
-                     isValid: { [tapRequestGate] in tapRequestGate.isActive(token) }) { [weak self] emitted in
+                     isValid: { [tapRequestGate] in tapRequestGate.isActive(token) }) { [weak self] result in
             self?.onQueue {
-                self?.handleTapResult(token: token, emitted: emitted, pressSessionID: pressSessionID)
+                self?.handleTapResult(token: token, result: result, pressSessionID: pressSessionID)
             }
         }
     }
 
-    private func handleTapResult(token: UInt64, emitted: Bool, pressSessionID: UInt64) {
+    private func handleTapResult(token: UInt64, result: VoiceTriggerBeginResult, pressSessionID: UInt64) {
         tapRequestGate.clear(token)
-        switch tapSession.confirm(token: token, emitted: emitted) {
+        switch tapSession.confirm(token: token, result: result) {
         case .started:
             // 超时从开始键实际发出后开始，遥控器漏发 STOP 也能清理。
             armTapTimeout()
@@ -701,7 +701,10 @@ final class VoiceBridgeApp: ATVVBridgeDelegate {
             } else {
                 io.end(true)
             }
-        case .startRejected:
+        case .startRejected(let needsRelease):
+            if needsRelease {
+                io.end(false)
+            }
             restoreMicrophone(allowRetry: true)
             if sessionActive && sessionID == pressSessionID {
                 if sessionRoutedRemoteAudio {
@@ -719,8 +722,11 @@ final class VoiceBridgeApp: ATVVBridgeDelegate {
             if sessionActive && sessionID == pressSessionID {
                 armStopTimeout(for: pressSessionID)
             }
-        case .stopRejected:
-            log("单击结束快捷键被前台切换拦截，保留原会话")
+        case .stopRejected(let needsRelease):
+            if needsRelease {
+                io.end(true)
+            }
+            log(needsRelease ? "单击结束快捷键发键失败，已补松并保留原会话" : "单击结束快捷键被前台切换拦截，保留原会话")
             if sessionActive && sessionID == pressSessionID {
                 armStopTimeout(for: pressSessionID)
             }
@@ -731,7 +737,7 @@ final class VoiceBridgeApp: ATVVBridgeDelegate {
 
     private func beginTrigger(_ config: VoiceTriggerConfig, processID: pid_t?,
                               isTapStop: Bool, isValid: @escaping () -> Bool,
-                              completion: @escaping (Bool) -> Void) {
+                              completion: @escaping (VoiceTriggerBeginResult) -> Void) {
         let request = VoiceTriggerRequest(
             context: VoiceTriggerContext(processID: processID, config: config),
             isTapStop: isTapStop,

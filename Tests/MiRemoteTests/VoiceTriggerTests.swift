@@ -85,25 +85,31 @@ struct VoiceTriggerTests {
 
         #expect(tap.press(appA, nowNs: 1_000_000_000) == .startTap(tapCfg, token: 1))
         #expect(tap.isOpen)
-        #expect(tap.confirm(token: 1, emitted: false) == .startRejected)
+        #expect(tap.confirm(token: 1, result: .rejected) == .startRejected(needsRelease: false))
         #expect(!tap.isOpen)
         #expect(tap.press(appA, nowNs: 1_050_000_000) == .startTap(tapCfg, token: 2))
-        #expect(tap.confirm(token: 2, emitted: true) == .started)
+        #expect(tap.confirm(token: 2, result: .failedWithKeyDown) == .startRejected(needsRelease: true))
+        #expect(!tap.isOpen)
+        #expect(tap.press(appA, nowNs: 1_100_000_000) == .startTap(tapCfg, token: 3))
+        #expect(tap.confirm(token: 3, result: .emitted) == .started)
         #expect(tap.isOpen)
 
-        #expect(tap.press(appA, nowNs: 2_000_000_000) == .stopTap(tapCfg, token: 3))
-        #expect(tap.confirm(token: 3, emitted: false) == .stopRejected)
+        #expect(tap.press(appA, nowNs: 2_000_000_000) == .stopTap(tapCfg, token: 4))
+        #expect(tap.confirm(token: 4, result: .rejected) == .stopRejected(needsRelease: false))
         #expect(tap.isOpen)
-        #expect(tap.press(appB, nowNs: 2_050_000_000) == .blockedByForeground)
-        #expect(tap.press(VoiceTriggerContext(processID: 101, config: tapDoubaoCfg), nowNs: 2_050_000_000)
-                == .stopTap(tapCfg, token: 4))
+        #expect(tap.press(appA, nowNs: 2_050_000_000) == .stopTap(tapCfg, token: 5))
+        #expect(tap.confirm(token: 5, result: .failedWithKeyDown) == .stopRejected(needsRelease: true))
+        #expect(tap.isOpen)
+        #expect(tap.press(appB, nowNs: 2_100_000_000) == .blockedByForeground)
+        #expect(tap.press(VoiceTriggerContext(processID: 101, config: tapDoubaoCfg), nowNs: 2_100_000_000)
+                == .stopTap(tapCfg, token: 6))
 
         let wasOpen = tap.reset()
         #expect(wasOpen)
         #expect(!tap.isOpen)
-        #expect(tap.press(appB, nowNs: 3_000_000_000) == .startTap(tapDoubaoCfg, token: 5))
-        #expect(tap.confirm(token: 4, emitted: true) == .stale)
-        #expect(tap.confirm(token: 5, emitted: true) == .started)
+        #expect(tap.press(appB, nowNs: 3_000_000_000) == .startTap(tapDoubaoCfg, token: 7))
+        #expect(tap.confirm(token: 6, result: .emitted) == .stale)
+        #expect(tap.confirm(token: 7, result: .emitted) == .started)
     }
 
     @Test func rejectedTapStopPreservesIMEWhileRejectedTapStartRestoresIME() {
@@ -289,7 +295,7 @@ struct VoiceTriggerTests {
         )
         #expect(endPosts == [true, false, true, false])
         #expect(endSleeps == [25_000, 80_000, 25_000])
-        #expect(endOutcome == .rejected(.emitFailed, restoreIME: true))
+        #expect(endOutcome == .rejected(.emitFailedWithKeyDown, restoreIME: true))
         #expect(endRestores == 1)
         #expect(endMachine.end(keepTapOpen: false) == .emitAndRestore(.init(config: doubleCfg, emission: .keyUp)))
         #expect(endMachine.end(keepTapOpen: false) == .none)
@@ -307,7 +313,7 @@ struct VoiceTriggerTests {
             sleeps: &shutdownSleeps,
             restoreCalls: &shutdownRestores
         )
-        #expect(shutdownOutcome == .rejected(.emitFailed, restoreIME: true))
+        #expect(shutdownOutcome == .rejected(.emitFailedWithKeyDown, restoreIME: true))
         #expect(shutdownMachine.shutdown() == .init(config: doubleCfg, emission: .keyUp))
         #expect(shutdownMachine.shutdown() == nil)
         #expect(shutdownMachine.end(keepTapOpen: false) == .none)
@@ -324,7 +330,7 @@ struct VoiceTriggerTests {
             sleeps: &repressSleeps,
             restoreCalls: &repressRestores
         )
-        #expect(firstOutcome == .rejected(.emitFailed, restoreIME: true))
+        #expect(firstOutcome == .rejected(.emitFailedWithKeyDown, restoreIME: true))
         #expect(repressMachine.begin(config: doubleCfg)
                 == .init(cleanupBeforeStart: .init(config: doubleCfg, emission: .keyUp), emission: .doubleTap))
     }
@@ -344,7 +350,7 @@ struct VoiceTriggerTests {
         )
         #expect(posts == [true, false])
         #expect(sleeps == [25_000])
-        #expect(outcome == .rejected(.emitFailed, restoreIME: true))
+        #expect(outcome == .rejected(.emitFailedWithKeyDown, restoreIME: true))
         #expect(restoreCalls == 1)
         #expect(machine.end(keepTapOpen: false) == .emitAndRestore(.init(config: doubleCfg, emission: .keyUp)))
     }
@@ -434,7 +440,7 @@ struct VoiceTriggerTests {
             sleeps: &tapStartSleeps,
             restoreCalls: &tapStartRestores
         )
-        #expect(tapStartOutcome == .rejected(.emitFailed, restoreIME: true))
+        #expect(tapStartOutcome == .rejected(.emitFailedWithKeyDown, restoreIME: true))
         #expect(tapStartRestores == 1)
         #expect(tapStartMachine.shutdown() == .init(config: tapDoubaoCfg, emission: .keyUp))
 
@@ -451,7 +457,7 @@ struct VoiceTriggerTests {
             sleeps: &tapStopSleeps,
             restoreCalls: &tapStopRestores
         )
-        #expect(tapStopOutcome == .rejected(.emitFailed, restoreIME: false))
+        #expect(tapStopOutcome == .rejected(.emitFailedWithKeyDown, restoreIME: false))
         #expect(tapStopRestores == 0)
         #expect(tapStopMachine.end(keepTapOpen: true) == .emitOnly(.init(config: tapDoubaoCfg, emission: .keyUp)))
 
@@ -471,5 +477,58 @@ struct VoiceTriggerTests {
         #expect(holdFailRestores == 1)
         #expect(holdFailMachine.end(keepTapOpen: false) == .none)
         #expect(holdFailMachine.shutdown() == nil)
+    }
+
+    @Test func jevPanelVoiceSessionTapSubmitSendsClosingTapToStartedContext() {
+        var session = JevPanelVoiceSession()
+        let startedCtx = VoiceTriggerContext(processID: 101, config: tapDoubaoCfg)
+
+        #expect(session.start(startedCtx) == .begin(startedCtx, token: 1))
+        #expect(session.isActive)
+        #expect(session.start(startedCtx) == .ignore)
+        #expect(session.complete(token: 1, result: .emitted) == .end(keepTapOpen: true))
+        #expect(session.isActive)
+
+        #expect(session.stop() == .beginStopTap(startedCtx, token: 2))
+        #expect(!session.isActive)
+        #expect(session.stop() == .waitForPendingStop)
+        #expect(session.complete(token: 2, result: .emitted) == .finishStop(endKeepTapOpen: false))
+        #expect(session.stop() == .none)
+
+        // hold 和 double 仍保持原有 end(keepTapOpen: false) 收尾。
+        let holdCtx = VoiceTriggerContext(processID: 101, config: holdCfg)
+        #expect(session.start(holdCtx) == .begin(holdCtx, token: 3))
+        #expect(session.stop() == .end(keepTapOpen: false))
+
+        let doubleCtx = VoiceTriggerContext(processID: 101, config: doubleCfg)
+        #expect(session.start(doubleCtx) == .begin(doubleCtx, token: 4))
+        #expect(session.stop() == .end(keepTapOpen: false))
+    }
+
+    @Test func jevPanelVoiceSessionTapFastStopAndPartialFailureHandling() {
+        var session = JevPanelVoiceSession()
+        let tapCtx = VoiceTriggerContext(processID: 101, config: tapDoubaoCfg)
+
+        // tap 开始仍在发键时立刻提交/关闭：等开始成功后自动补发结束单击。
+        #expect(session.start(tapCtx) == .begin(tapCtx, token: 1))
+        #expect(session.stop() == .waitForPendingStart)
+        #expect(!session.isActive)
+        #expect(session.complete(token: 1, result: .emitted) == .beginStopTap(tapCtx, token: 2))
+        #expect(session.complete(token: 2, result: .failedWithKeyDown) == .finishStop(endKeepTapOpen: true))
+
+        // tap 开始直接拒发 + stopPending：直接结束且不补发多余 end。
+        #expect(session.start(tapCtx) == .begin(tapCtx, token: 3))
+        #expect(session.stop() == .waitForPendingStart)
+        #expect(session.complete(token: 3, result: .rejected) == .finishStop(endKeepTapOpen: nil))
+
+        // tap 开始按下成功但抬起失败 + stopPending：补发 end(keepTapOpen: false) 释放按键并收尾。
+        #expect(session.start(tapCtx) == .begin(tapCtx, token: 4))
+        #expect(session.stop() == .waitForPendingStart)
+        #expect(session.complete(token: 4, result: .failedWithKeyDown) == .finishStop(endKeepTapOpen: false))
+
+        // 非 pending 下部分失败：同样需要 end(keepTapOpen: false) 释放。
+        #expect(session.start(tapCtx) == .begin(tapCtx, token: 5))
+        #expect(session.complete(token: 5, result: .failedWithKeyDown) == .end(keepTapOpen: false))
+        #expect(!session.isActive)
     }
 }

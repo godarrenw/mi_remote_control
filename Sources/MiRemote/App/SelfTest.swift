@@ -1417,7 +1417,7 @@ enum SelfTest {
                 io: VoiceBridgeApp.VoiceIO(
                     engageMic: { _ in inputSwitches += 1; return true },
                     restoreMic: { inputRestores += 1; return true },
-                    begin: { request, done in keys.append(request.context.config); done(true) }, end: { releases.append($0) },
+                    begin: { request, done in keys.append(request.context.config); done(.emitted) }, end: { releases.append($0) },
                     cancel: {}, shutdown: {}
                 ),
                 schedule: { work.append(($0, $1)) },
@@ -1569,12 +1569,12 @@ enum SelfTest {
             let tapContext = VoiceTriggerContext(processID: 101, config: tapCfg)
             var tapSession = TapVoiceSession()
             expect(tapSession.press(tapContext, nowNs: 0) == .startTap(tapCfg, token: 1), "tap 首按开始录音")
-            expect(tapSession.confirm(token: 1, emitted: true) == .started, "tap 首按发键成功后锁存")
+            expect(tapSession.confirm(token: 1, result: .emitted) == .started, "tap 首按发键成功后锁存")
             expect(sm.begin(config: tapCfg).emission == .tap, "tap 首按发单击")
             expect(sm.end(keepTapOpen: tapSession.isOpen) == .none, "tap 首按松开不提前恢复输入法")
             expect(tapSession.press(tapContext, nowNs: 249_999_999) == .ignored, "tap 250ms 内第二次按下合并")
             expect(tapSession.press(tapContext, nowNs: 250_000_000) == .stopTap(tapCfg, token: 2), "tap 250ms 后允许次按结束")
-            expect(tapSession.confirm(token: 2, emitted: true) == .stopped, "tap 次按发键成功后解除锁存")
+            expect(tapSession.confirm(token: 2, result: .emitted) == .stopped, "tap 次按发键成功后解除锁存")
             expect(sm.begin(config: tapCfg).emission == .tap, "tap 次按发单击")
             expect(sm.end(keepTapOpen: tapSession.isOpen) == .restoreOnly, "tap 次按结束后才恢复输入法")
             expect(sm.begin(config: tapCfg).emission == .tap, "tap 可以重新按下")

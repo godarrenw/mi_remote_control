@@ -65,6 +65,13 @@ struct VoiceTriggerRequest {
     }
 }
 
+/// 异步发键完成结果：区分成功、未遗留按下态的失败，以及按下已发出但抬起失败需补松。
+enum VoiceTriggerBeginResult: Equatable {
+    case emitted
+    case rejected
+    case failedWithKeyDown
+}
+
 /// CGEvent 热键是全局发送的。用发起进程识别会话，避免把结束热键发给另一个 App。
 struct TapVoiceSession {
     static let timeoutSeconds = 60
@@ -94,9 +101,9 @@ struct TapVoiceSession {
 
     enum Confirmation: Equatable {
         case started
-        case startRejected
+        case startRejected(needsRelease: Bool)
         case stopped
-        case stopRejected
+        case stopRejected(needsRelease: Bool)
         case stale
     }
 
@@ -146,24 +153,36 @@ struct TapVoiceSession {
     }
 
     /// 异步触发线程回传实际发键结果后再落定锁存，避免因切输入法期间切走 App 导致状态错位。
-    mutating func confirm(token: UInt64, emitted: Bool) -> Confirmation {
+    mutating func confirm(token: UInt64, result: VoiceTriggerBeginResult) -> Confirmation {
         switch phase {
         case .starting(let context, let expected, let previousTap) where expected == token:
-            if emitted {
+            switch result {
+            case .emitted:
                 phase = .open(context: context)
                 return .started
+            case .rejected:
+                phase = .idle
+                lastTap = previousTap
+                return .startRejected(needsRelease: false)
+            case .failedWithKeyDown:
+                phase = .idle
+                lastTap = previousTap
+                return .startRejected(needsRelease: true)
             }
-            phase = .idle
-            lastTap = previousTap
-            return .startRejected
         case .stopping(let context, let expected, let previousTap) where expected == token:
-            if emitted {
+            switch result {
+            case .emitted:
                 phase = .idle
                 return .stopped
+            case .rejected:
+                phase = .open(context: context)
+                lastTap = previousTap
+                return .stopRejected(needsRelease: false)
+            case .failedWithKeyDown:
+                phase = .open(context: context)
+                lastTap = previousTap
+                return .stopRejected(needsRelease: true)
             }
-            phase = .open(context: context)
-            lastTap = previousTap
-            return .stopRejected
         default:
             return .stale
         }
@@ -284,6 +303,7 @@ struct VoiceTriggerExecutor {
         case invalidated
         case foregroundMismatch
         case emitFailed
+        case emitFailedWithKeyDown
     }
 
     enum EmitResult: Equatable {
@@ -374,7 +394,7 @@ struct VoiceTriggerExecutor {
             machine.rollbackBegin(keyRemainsDown: true)
             let shouldRestoreIME = !request.isTapStop
             if shouldRestoreIME { restoreIME(cfg) }
-            return .rejected(.emitFailed, restoreIME: shouldRestoreIME)
+            return .rejected(.emitFailedWithKeyDown, restoreIME: shouldRestoreIME)
         }
     }
 }
@@ -495,10 +515,10 @@ enum VoiceTrigger {
 
     /// 遥控器语音键按下
     static func begin(_ request: VoiceTriggerRequest,
-                      completion: @escaping (Bool) -> Void = { _ in }) {
+                      completion: @escaping (VoiceTriggerBeginResult) -> Void = { _ in }) {
         queue.async {
             guard request.isValid() else {
-                completion(false)
+                completion(.rejected)
                 return
             }
             releaseWork?.cancel()
@@ -516,9 +536,11 @@ enum VoiceTrigger {
                 if emission == .keyDown {
                     downAtNs = DispatchTime.now().uptimeNanoseconds
                 }
-                completion(true)
+                completion(.emitted)
+            case .rejected(.emitFailedWithKeyDown, _):
+                completion(.failedWithKeyDown)
             case .skipped, .rejected:
-                completion(false)
+                completion(.rejected)
             }
         }
     }
