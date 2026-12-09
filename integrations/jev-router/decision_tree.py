@@ -204,7 +204,7 @@ def _format_candidate_desc(
         parts.append(summary)
     if extra:
         parts.append(extra)
-    return " | ".join(parts)[:220]
+    return " | ".join(parts)[:700]
 
 
 def Path_name(p: str) -> str:
@@ -341,7 +341,7 @@ def prune_candidates(
             if w.get("branch"):
                 extra.append(w["branch"].replace("refs/heads/", ""))
 
-            live_snip = " | ".join(t.strip()[:80] for t in term_texts[:2] if t.strip())
+            live_snip = " | ".join(t.strip()[:260] for t in term_texts[:3] if t.strip())
             full_summary = f"{summary} [终端:{live_snip}]" if live_snip else summary
 
             candidates.append(
@@ -357,7 +357,7 @@ def prune_candidates(
                     "isUnread": is_unread,
                     "isArchived": is_archived,
                     "lastActivityAt": last_act,
-                    "description": _format_candidate_desc(label, "worktree", aliases, full_summary[:180], ",".join(extra)),
+                    "description": _format_candidate_desc(label, "worktree", aliases, full_summary[:600], ",".join(extra)),
                     "meta": w,
                     "_sort": sort_key,
                 }
@@ -373,7 +373,7 @@ def prune_candidates(
                     continue
                 if "inLayout" in t and not t.get("inLayout"):
                     continue
-                preview = (t.get("preview") or "").replace("\n", " ").strip()[-160:]
+                preview = (t.get("preview") or "").replace("\n", " ").strip()[-500:]
                 agent_id = t.get("agentIdentity") or ""
                 t_title = (t.get("title") or "").strip()
                 t_label = t_title if (t_title and t_title not in ("agy", "~")) else f"{Path_name(t.get('worktreePath', ''))} · {agent_id or t_title or 'terminal'}"
@@ -389,11 +389,11 @@ def prune_candidates(
                         "kind": "terminal",
                         "label": t_label,
                         "aliases": [],
-                        "summary": preview[:120],
+                        "summary": preview[:220],
                         "status_label": "终端",
                         "updated_label": _format_relative_time(last_act),
                         "lastActivityAt": last_act,
-                        "description": _format_candidate_desc(t_label, "terminal", [], preview[:160]),
+                        "description": _format_candidate_desc(t_label, "terminal", [], preview[:500]),
                         "meta": t,
                         "_sort": (1 if kw >= 10 else 0, today_bucket, 1, kw, 0, last_act),
                     }
@@ -415,7 +415,9 @@ def prune_candidates(
                     ctitle = c.get("title") or "Chat"
                     label = f"{bname} · {ctitle}"
                     last_act = int(c.get("lastActivityAt") or 0)
-                    snippet = c.get("lastAsked") or c.get("lastSaid") or summary
+                    asked = (c.get("lastAsked") or "").strip()
+                    said = (c.get("lastSaid") or "").strip()
+                    snippet = f"问:{asked[:200]} 答:{said[:220]}" if (asked and said) else (asked or said or summary)
                     kw = _keyword_score(query, [bname, ctitle, *aliases, summary, snippet])
                     is_home = bool(c.get("home") or ctitle.lower() == "home")
                     # 用户主要在主对话(Home)与项目工作区下对话，非 Home 子对话降权
@@ -427,11 +429,11 @@ def prune_candidates(
                             "label": label,
                             "bot_name": bname,
                             "aliases": aliases,
-                            "summary": snippet[:120],
+                            "summary": snippet[:180],
                             "status_label": "主对话" if is_home else "Bot",
                             "updated_label": _format_relative_time(last_act),
                             "lastActivityAt": last_act,
-                            "description": _format_candidate_desc(label, "bot_chat", aliases, snippet[:100]),
+                            "description": _format_candidate_desc(label, "bot_chat", aliases, snippet[:450]),
                             "meta": {"bot": b, "chat": c},
                             "_sort": sort_key,
                         }
@@ -637,7 +639,14 @@ def _probe_orca_target(
         "query": query,
         "intent": intent_hint,
         "candidates": [
-            {"id": c["id"], "kind": c["kind"], "label": c["label"], "summary": c["summary"]}
+            {
+                "id": c["id"],
+                "kind": c["kind"],
+                "label": c["label"],
+                "status": c.get("status_label", ""),
+                "updated": c.get("updated_label", ""),
+                "detail": c.get("description") or c.get("summary", ""),
+            }
             for c in candidates
         ],
     }

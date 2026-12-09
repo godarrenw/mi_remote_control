@@ -153,8 +153,8 @@ def collect_state(
                         "id": c.get("id", ""),
                         "title": c.get("title", ""),
                         "lastActivityAt": c.get("lastActivityAt") or 0,
-                        "lastAsked": (c.get("lastAsked") or "")[:200],
-                        "lastSaid": (c.get("lastSaid") or "")[:240],
+                        "lastAsked": (c.get("lastAsked") or "")[:500],
+                        "lastSaid": (c.get("lastSaid") or "")[:600],
                         "home": bool(c.get("home", False)),
                         "closed": bool(c.get("closed", False)),
                     }
@@ -212,7 +212,7 @@ def collect_state(
             "orphaned": bool(t.get("orphaned", False)),
             "lastOutputAt": t.get("lastOutputAt") or 0,
             "agentIdentity": t.get("agentIdentity") or "",
-            "preview": (t.get("preview") or "")[-280:],
+            "preview": (t.get("preview") or "")[-1200:],
         }
         for t in raw_terminals
         if t.get("handle")
