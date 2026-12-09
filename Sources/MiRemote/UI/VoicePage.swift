@@ -160,8 +160,16 @@ struct VoicePage: View {
                                 }
                             }
                         }
-                        Text("这里设置的是遥控器开始传音时，MiRemote 向当前 App 发送的快捷键。请先在对应语音工具里设成同一个键和同一种触发方式：按住说话 = 按下保持、松开抬起；单击 = 按一下遥控器开关一次（松开不再补发）；双击 = 按下发双击开始、松开发单击结束。")
+                        Text("请将快捷键和触发方式设得与语音工具一致。按住说话：随遥控器按下和松开。单击：每次按下发一次单击。双击：按下发双击开始，松开发单击结束。")
                             .font(.footnote).foregroundStyle(.secondary)
+                        if model.voiceRule(for: selectedProfile).mode == "tap" {
+                            Text("单击模式请回到发起录音的 App 再按语音键结束。MiRemote 在 60 秒后清理会话，语音工具的录音可在工具内停止。")
+                                .font(.footnote).foregroundStyle(.secondary)
+                            if model.voiceMode == .remoteMic {
+                                Text("遥控器松手后若停止传音，虚拟声卡保持静音，直到会话结束。")
+                                    .font(.footnote).foregroundStyle(.secondary)
+                            }
+                        }
                     }
                     .padding(Spacing.cardPadding)
                 }

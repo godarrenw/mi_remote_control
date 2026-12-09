@@ -1401,6 +1401,66 @@ enum SelfTest {
             expect(bad.keyName == "fn" && bad.mode == .tap, "CLI 坏值安全回落配置值")
         }
 
+        do {
+            let cfg = VoiceTriggerConfig(keyName: "f13", mode: .tap, imeBundlePrefix: nil)
+            let other = VoiceTriggerConfig(keyName: "fn", mode: .tap, imeBundlePrefix: nil)
+            var context = VoiceTriggerContext(processID: 101, config: cfg)
+            var keys: [VoiceTriggerConfig] = []
+            var releases: [Bool] = []
+            var inputSwitches = 0
+            var inputRestores = 0
+            var work: [(DispatchTimeInterval, DispatchWorkItem)] = []
+            var nowNs: UInt64 = 0
+            let voice = VoiceBridgeApp(
+                outputName: nil, wavPath: nil, gainDB: 0, verbose: false,
+                switchInput: true, doubao: true, sinkOverride: RecordingPCMSink(),
+                io: VoiceBridgeApp.VoiceIO(
+                    engageMic: { _ in inputSwitches += 1; return true },
+                    restoreMic: { inputRestores += 1; return true },
+                    begin: { request, done in keys.append(request.context.config); done(.emitted) }, end: { releases.append($0) },
+                    cancel: {}, shutdown: {}
+                ),
+                schedule: { work.append(($0, $1)) },
+                nowNs: { nowNs }
+            )
+            voice.resolveTriggerContext = { context }
+            func pressVoice() {
+                nowNs += 1_000_000_000
+                voice.queue.sync {
+                    voice.atvvVoiceStarted()
+                    voice.atvvAudioFrame(Data([0]), sync: nil)
+                    voice.atvvVoiceStopped()
+                }
+            }
+
+            pressVoice()
+            expect(!work.contains { $0.0 == .milliseconds(1_200) } && releases == [true],
+                   "tap 第一击松手后保留默认输入和输入法")
+            context = VoiceTriggerContext(processID: 202, config: other)
+            pressVoice()
+            expect(keys == [cfg] && inputSwitches == 1,
+                   "tap 跨 App 不发快捷键也不重新切换默认输入")
+            context = VoiceTriggerContext(processID: 101, config: other)
+            pressVoice()
+            voice.queue.sync { work.first { $0.0 == .milliseconds(1_200) }?.1.perform() }
+            expect(keys == [cfg, cfg] && releases == [true, false] && inputRestores == 1,
+                   "tap 切回时沿用原快捷键，结束后恢复默认输入")
+
+            var selection = DefaultInputSelection()
+            let switched = selection.engage(target: 2, current: 1) { $0 == 2 }
+            var restored = false
+            selection.restore(current: 3) { _ in restored = true; return true }
+            expect(switched && !restored, "手动改选默认输入后保留用户的选择")
+
+            var retrySelection = DefaultInputSelection()
+            _ = retrySelection.engage(target: 2, current: 1) { $0 == 2 }
+            let readFailed = retrySelection.restore(current: nil) { _ in true }
+            var restoredAfterRetry: UInt32?
+            let retried = retrySelection.restore(current: 2) { restoredAfterRetry = $0; return true }
+            expect(readFailed == .retryNeeded && retried == .restored && restoredAfterRetry == 1,
+                   "默认输入读取失败时保留待恢复记录并允许重试")
+        }
+
         // CZ-5. 模式 B 的契约是「只触发、不碰音频」：即使收到遥控器音频帧，
         // 也不能启动、写入或停止 BlackHole sink；模式 A 保持完整音频生命周期。
         do {
@@ -1485,56 +1545,40 @@ enum SelfTest {
 
         // 语音触发状态机：tap 只在按下发键、松开不补发；double 保持双击开始 / 单击结束。
         do {
-            let coalesceNs = VoiceTriggerPlan.tapCoalesceMs * 1_000_000
-            expect(VoiceTriggerPlan.begin(mode: .hold, sessionActive: false, nsSinceLastClick: nil) == .keyDown,
-                   "hold begin = keyDown")
-            expect(VoiceTriggerPlan.begin(mode: .hold, sessionActive: true, nsSinceLastClick: nil) == .none,
-                   "hold 抖动合并：已按下不再发 keyDown")
-            expect(VoiceTriggerPlan.end(mode: .hold, sessionActive: true) == .keyUp,
-                   "hold end = keyUp")
-            expect(VoiceTriggerPlan.end(mode: .hold, sessionActive: false) == .none,
-                   "hold 未按下时 end 为空")
-            expect(VoiceTriggerPlan.begin(mode: .tap, sessionActive: false, nsSinceLastClick: nil) == .tap,
-                   "tap begin = 一次单击")
-            expect(VoiceTriggerPlan.end(mode: .tap, sessionActive: false) == .none,
-                   "tap end 不再发键")
-            expect(VoiceTriggerPlan.shutdown(mode: .tap, holdIsDown: false, doubleSessionActive: false) == .none,
-                   "tap shutdown 不补发单击")
-            expect(VoiceTriggerPlan.begin(mode: .double, sessionActive: false, nsSinceLastClick: nil) == .doubleTap,
-                   "double begin = 一次双击")
-            expect(VoiceTriggerPlan.end(mode: .double, sessionActive: true) == .tap,
-                   "double end = 结束单击")
-            expect(VoiceTriggerPlan.end(mode: .double, sessionActive: false) == .none,
-                   "double 未处于活跃会话时 end 不发键")
-            expect(VoiceTriggerPlan.shutdown(mode: .double, holdIsDown: false, doubleSessionActive: true) == .tap,
-                   "double shutdown 在活跃会话时补发结束单击")
-            expect(VoiceTriggerPlan.shutdown(mode: .double, holdIsDown: false, doubleSessionActive: false) == .none,
-                   "double shutdown 无活跃会话时不补发")
-            expect(VoiceTriggerPlan.begin(mode: .tap, sessionActive: false, nsSinceLastClick: coalesceNs - 1) == .none,
-                   "tap 250ms 内第二次 begin 合并")
-            expect(VoiceTriggerPlan.begin(mode: .tap, sessionActive: false, nsSinceLastClick: coalesceNs) == .tap,
-                   "tap 250ms 后允许下一次单击")
-            expect(VoiceTriggerPlan.shutdown(mode: .hold, holdIsDown: true, doubleSessionActive: false) == .keyUp,
-                   "hold shutdown 仍对称释放，避免修饰键粘住")
-            expect(VoiceTriggerPlan.shutdown(mode: nil, holdIsDown: true, doubleSessionActive: false) == .keyUp,
-                   "无锁存配置时 shutdown 仍释放按着的键")
-
             var sm = VoiceTriggerStateMachine()
-            let doubleCfg = VoiceTriggerConfig(keyName: "right_option", mode: .double, imeBundlePrefix: "com.bytedance.inputmethod")
-            expect(sm.begin(config: doubleCfg, nowNs: 1_000_000_000).emission == .doubleTap, "double 完整周期开始发双击")
-            expect(sm.end(fallbackConfig: doubleCfg) == .emitAndRestore(.init(config: doubleCfg, emission: .tap)),
-                   "double 完整周期结束发单击并恢复输入法")
-            expect(sm.begin(config: doubleCfg, nowNs: 1_180_000_000).emission == .doubleTap,
-                   "double 结束 180ms 后重新按下不被合并")
-            expect(sm.end(fallbackConfig: doubleCfg) == .emitAndRestore(.init(config: doubleCfg, emission: .tap)),
-                   "double 第二次结束仍发单击")
+            let holdCfg = VoiceTriggerConfig()
+            expect(sm.begin(config: holdCfg).emission == .keyDown, "hold 开始按下触发键")
+            expect(sm.begin(config: holdCfg).emission == .none, "hold 抖动合并：已按下不再发 keyDown")
+            expect(sm.end(keepTapOpen: false) == .scheduleHoldRelease, "hold 结束安排松键")
+            expect(sm.completeHoldRelease() == .init(config: holdCfg, emission: .keyUp),
+                   "hold 用原配置松开触发键")
+            expect(sm.end(keepTapOpen: false) == .none, "hold 未按下时 end 为空")
+            expect(sm.begin(config: holdCfg).emission == .keyDown, "hold 可以重新按下")
+            expect(sm.shutdown() == .init(config: holdCfg, emission: .keyUp), "hold shutdown 对称释放触发键")
 
-            var tapSM = VoiceTriggerStateMachine()
+            let doubleCfg = VoiceTriggerConfig(keyName: "right_option", mode: .double, imeBundlePrefix: "com.bytedance.inputmethod")
+            expect(sm.begin(config: doubleCfg).emission == .doubleTap, "double 完整周期开始发双击")
+            expect(sm.end(keepTapOpen: false) == .emitAndRestore(.init(config: doubleCfg, emission: .tap)),
+                   "double 完整周期结束发单击并恢复输入法")
+            expect(sm.end(keepTapOpen: false) == .none, "double 未处于活跃会话时 end 不发键")
+            expect(sm.begin(config: doubleCfg).emission == .doubleTap, "double 结束后立即按下仍发双击")
+            expect(sm.shutdown() == .init(config: doubleCfg, emission: .tap), "double shutdown 补发结束单击")
+            expect(sm.shutdown() == nil, "double shutdown 无活跃会话时不补发")
+
             let tapCfg = VoiceTriggerConfig(keyName: "fn", mode: .tap, imeBundlePrefix: "com.bytedance.inputmethod")
-            expect(tapSM.begin(config: tapCfg, nowNs: 2_000_000_000).emission == .tap, "tap 首按开始发单击")
-            expect(tapSM.end(fallbackConfig: tapCfg) == .none, "tap 首按松开不提前恢复输入法")
-            expect(tapSM.begin(config: tapCfg, nowNs: 2_500_000_000).emission == .tap, "tap 次按结束发单击")
-            expect(tapSM.end(fallbackConfig: tapCfg) == .restoreOnly(tapCfg), "tap 次按结束后才恢复输入法")
+            let tapContext = VoiceTriggerContext(processID: 101, config: tapCfg)
+            var tapSession = TapVoiceSession()
+            expect(tapSession.press(tapContext, nowNs: 0) == .startTap(tapCfg, token: 1), "tap 首按开始录音")
+            expect(tapSession.confirm(token: 1, result: .emitted) == .started, "tap 首按发键成功后锁存")
+            expect(sm.begin(config: tapCfg).emission == .tap, "tap 首按发单击")
+            expect(sm.end(keepTapOpen: tapSession.isOpen) == .none, "tap 首按松开不提前恢复输入法")
+            expect(tapSession.press(tapContext, nowNs: 249_999_999) == .ignored, "tap 250ms 内第二次按下合并")
+            expect(tapSession.press(tapContext, nowNs: 250_000_000) == .stopTap(tapCfg, token: 2), "tap 250ms 后允许次按结束")
+            expect(tapSession.confirm(token: 2, result: .emitted) == .stopped, "tap 次按发键成功后解除锁存")
+            expect(sm.begin(config: tapCfg).emission == .tap, "tap 次按发单击")
+            expect(sm.end(keepTapOpen: tapSession.isOpen) == .restoreOnly, "tap 次按结束后才恢复输入法")
+            expect(sm.begin(config: tapCfg).emission == .tap, "tap 可以重新按下")
+            expect(sm.shutdown() == nil, "tap shutdown 不补发单击")
         }
 
         print(failures == 0 ? "SELF-TEST PASS" : "SELF-TEST FAIL (\(failures))")

@@ -233,6 +233,7 @@ final class GUIAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, N
             }
             services.onJevCommandPanel = {
                 JevCommandPanelController.shared.engine = services.keyMapper?.engine
+                JevCommandPanelController.shared.resolveTriggerContext = services.voiceApp.resolveTriggerContext
                 JevCommandPanelController.shared.show()
             }
             let previous = services.eventListener.onEvent

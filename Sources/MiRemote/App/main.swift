@@ -88,25 +88,21 @@ while let argument = args.first {
         uiPreview = true
     case "--config":
         if !args.isEmpty { opts.configPath = args.removeFirst() }
-    // 语音触发三件套：既立即生效（--run-action 在参数解析期执行），也记录进 opts，
-    // 由 AppServices 按「CLI 覆盖 配置(voiceProfiles.global) 覆盖 内置默认」统一合并。
+    // AppServices 按「CLI 覆盖 配置(voiceProfiles.global) 覆盖 内置默认」合并语音触发配置。
     case "--trigger-key":
         if !args.isEmpty {
             let value = args.removeFirst()
-            VoiceTrigger.config.keyName = value
             opts.cliTriggerKey = value
         }
     case "--trigger-mode":
         if !args.isEmpty {
             let value = args.removeFirst()
-            if let mode = VoiceTriggerConfig.Mode(rawValue: value) { VoiceTrigger.config.mode = mode }
             opts.cliTriggerMode = value
         }
     case "--ime":
         if !args.isEmpty {
             let value = args.removeFirst()
             let prefix = value == "none" ? nil : value
-            VoiceTrigger.config.imeBundlePrefix = prefix
             opts.cliIMEGiven = true
             opts.cliIME = prefix
         }

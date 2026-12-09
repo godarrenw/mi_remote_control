@@ -98,7 +98,7 @@ final class ATVVBridge: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate
 
     // MARK: - 运行时状态
 
-    private let queue = DispatchQueue(label: "com.miremote.atvv", qos: .userInitiated)
+    private let queue: DispatchQueue
     private var central: CBCentralManager!
 
     /// 用户意图：start() 置真、stop() 置假。断线后据此决定是否自动重连。
@@ -157,8 +157,9 @@ final class ATVVBridge: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate
 
     // MARK: - 生命周期
 
-    init(delegate: ATVVBridgeDelegate?) {
+    init(delegate: ATVVBridgeDelegate?, queue: DispatchQueue) {
         self.delegate = delegate
+        self.queue = queue
         super.init()
         // 在专用 queue 上创建 central，delegate 回调都落到该 queue。
         central = CBCentralManager(delegate: self, queue: queue)

@@ -54,6 +54,161 @@ final class JevCommandModel: ObservableObject {
     }
 }
 
+/// 隔离提交前的文本轮询代次：开始关闭/重开/新提交时立即失效，阻止取消后仍发送路由请求。
+struct JevSubmitPollGate {
+    private var generation: UInt64 = 0
+    private var closing = false
+
+    mutating func resetForOpen() {
+        closing = false
+        generation &+= 1
+    }
+
+    mutating func beginSubmit() -> UInt64? {
+        guard !closing else { return nil }
+        generation &+= 1
+        return generation
+    }
+
+    mutating func beginClose() {
+        closing = true
+        generation &+= 1
+    }
+
+    mutating func invalidate() {
+        generation &+= 1
+    }
+
+    func isValid(_ token: UInt64) -> Bool {
+        !closing && generation == token
+    }
+}
+
+/// 管理 JEV 面板单次自动收音的触发状态：
+/// hold/double 沿用 begin + end(keepTapOpen: false)；
+/// tap 锁存发起时的快捷键与进程，在提交或关闭时用同一快捷键向原进程发结束单击。
+struct JevPanelVoiceSession {
+    enum StartAction: Equatable {
+        case begin(VoiceTriggerContext, token: UInt64)
+        case ignore
+    }
+
+    enum StopAction: Equatable {
+        case none
+        case end(keepTapOpen: Bool)
+        case beginStopTap(VoiceTriggerContext, token: UInt64)
+        case waitForPendingStart
+        case waitForPendingStop
+    }
+
+    enum StopCleanup: Equatable {
+        case none
+        case end(keepTapOpen: Bool)
+        case restoreIME(VoiceTriggerConfig)
+    }
+
+    enum CompletionAction: Equatable {
+        case none
+        case end(keepTapOpen: Bool)
+        case beginStopTap(VoiceTriggerContext, token: UInt64)
+        case finishStop(StopCleanup)
+    }
+
+    private enum Phase: Equatable {
+        case idle
+        case nonTap(VoiceTriggerConfig)
+        case startingTap(context: VoiceTriggerContext, token: UInt64, stopPending: Bool)
+        case activeTap(context: VoiceTriggerContext)
+        case stoppingTap(config: VoiceTriggerConfig, token: UInt64)
+    }
+
+    private var phase: Phase = .idle
+    private var nextToken: UInt64 = 0
+
+    var isActive: Bool {
+        switch phase {
+        case .nonTap, .activeTap: return true
+        case .startingTap(_, _, let stopPending): return !stopPending
+        case .idle, .stoppingTap: return false
+        }
+    }
+
+    mutating func start(_ context: VoiceTriggerContext) -> StartAction {
+        switch phase {
+        case .startingTap(let existing, _, false) where existing == context:
+            return .ignore
+        case .activeTap(let existing) where existing == context:
+            return .ignore
+        default:
+            break
+        }
+        nextToken &+= 1
+        let token = nextToken
+        if context.config.mode == .tap {
+            phase = .startingTap(context: context, token: token, stopPending: false)
+        } else {
+            phase = .nonTap(context.config)
+        }
+        return .begin(context, token: token)
+    }
+
+    mutating func stop() -> StopAction {
+        switch phase {
+        case .idle:
+            return .none
+        case .nonTap:
+            phase = .idle
+            return .end(keepTapOpen: false)
+        case .startingTap(let context, let token, _):
+            phase = .startingTap(context: context, token: token, stopPending: true)
+            return .waitForPendingStart
+        case .activeTap(let context):
+            nextToken &+= 1
+            let token = nextToken
+            phase = .stoppingTap(config: context.config, token: token)
+            return .beginStopTap(context, token: token)
+        case .stoppingTap:
+            return .waitForPendingStop
+        }
+    }
+
+    mutating func complete(token: UInt64, result: VoiceTriggerBeginResult) -> CompletionAction {
+        switch phase {
+        case .startingTap(let context, let expected, let stopPending) where expected == token:
+            switch result {
+            case .emitted:
+                if stopPending {
+                    nextToken &+= 1
+                    let stopToken = nextToken
+                    phase = .stoppingTap(config: context.config, token: stopToken)
+                    return .beginStopTap(context, token: stopToken)
+                }
+                phase = .activeTap(context: context)
+                return .end(keepTapOpen: true)
+            case .rejected:
+                phase = .idle
+                return stopPending ? .finishStop(.none) : .none
+            case .failedWithKeyDown:
+                phase = .idle
+                return stopPending ? .finishStop(.end(keepTapOpen: false)) : .end(keepTapOpen: false)
+            }
+        case .stoppingTap(let config, let expected) where expected == token:
+            phase = .idle
+            switch result {
+            case .emitted:
+                return .finishStop(.end(keepTapOpen: false))
+            case .rejected:
+                // 放弃会话且不向当前前景 App 补发单击时，仍需安排恢复切换过的输入法。
+                return .finishStop(config.imeBundlePrefix != nil ? .restoreIME(config) : .none)
+            case .failedWithKeyDown:
+                return .finishStop(.end(keepTapOpen: false))
+            }
+        default:
+            return .none
+        }
+    }
+}
+
 @MainActor
 final class JevCommandPanelController {
     static let shared = JevCommandPanelController()
@@ -62,10 +217,14 @@ final class JevCommandPanelController {
     private let model = JevCommandModel()
     private var dismissWork: DispatchWorkItem?
     private var keyMonitor: Any?
-    private var autoVoiceActive = false
+    private var voiceSession = JevPanelVoiceSession()
+    private var submitPollGate = JevSubmitPollGate()
+    private var panelOpenGeneration: UInt64 = 0
+    private var pendingClose: (openGeneration: UInt64, restorePreviousApp: Bool, onClosed: (() -> Void)?)?
     private var previousApp: NSRunningApplication?
     private var requestGeneration: UInt64 = 0
     weak var engine: MappingEngine?
+    var resolveTriggerContext: (() -> VoiceTriggerContext)?
 
     private static let directSession: URLSession = {
         let cfg = URLSessionConfiguration.ephemeral
@@ -78,6 +237,10 @@ final class JevCommandPanelController {
         dismissWork?.cancel()
         dismissWork = nil
         requestGeneration &+= 1
+        panelOpenGeneration &+= 1
+        submitPollGate.resetForOpen()
+        pendingClose = nil
+        let openGen = panelOpenGeneration
         model.resetForOpen()
 
         if let front = NSWorkspace.shared.frontmostApplication,
@@ -121,10 +284,9 @@ final class JevCommandPanelController {
             p.makeKeyAndOrderFront(nil)
             installKeyMonitor()
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.08) { [weak self] in
-                guard let self, self.panel?.isVisible == true else { return }
+                guard let self, self.panelOpenGeneration == openGen, self.panel?.isVisible == true else { return }
                 self.model.focusToken &+= 1
-                self.autoVoiceActive = true
-                VoiceTrigger.begin()
+                self.startAutoVoice()
                 self.model.stageText = "正在收音…松开电源键自动执行，按其他键取消"
             }
             engine?.setOverlayCapture { [weak self] event, isCurrent in
@@ -133,16 +295,19 @@ final class JevCommandPanelController {
                     if event.key == .voice {
                         if event.isDown {
                             // 误开意图识别面板后按麦克风键：立即关闭面板、恢复原窗口焦点并触发常规语音听写
-                            self.close(restorePreviousApp: true)
-                            DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) {
-                                VoiceTrigger.begin()
+                            let closeGen = self.panelOpenGeneration
+                            self.close(restorePreviousApp: true) { [weak self] in
+                                DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) { [weak self] in
+                                    guard let self, self.panelOpenGeneration == closeGen else { return }
+                                    self.triggerExternalVoice()
+                                }
                             }
                         }
                         return
                     }
                     if !event.isDown {
                         // 长按电源键松开时：立刻结束收音并自动提交执行（无需再按 Enter）
-                        if event.key == .power && self.autoVoiceActive && self.model.phase == .idle {
+                        if event.key == .power && self.voiceSession.isActive && self.model.phase == .idle {
                             self.submitCurrent(confirm: true)
                         }
                         return
@@ -153,19 +318,33 @@ final class JevCommandPanelController {
         }
     }
 
-    func close(restorePreviousApp: Bool = true) {
+    func close(restorePreviousApp: Bool = true, onClosed: (() -> Void)? = nil) {
+        submitPollGate.beginClose()
         dismissWork?.cancel()
         dismissWork = nil
         requestGeneration &+= 1
-        if autoVoiceActive {
-            autoVoiceActive = false
-            VoiceTrigger.end()
-        }
         engine?.setOverlayCapture(nil)
         if let monitor = keyMonitor {
             NSEvent.removeMonitor(monitor)
             keyMonitor = nil
         }
+        switch voiceSession.stop() {
+        case .none:
+            finishClose(restorePreviousApp: restorePreviousApp, onClosed: onClosed)
+        case .end(let keepTapOpen):
+            VoiceTrigger.end(keepTapOpen: keepTapOpen)
+            finishClose(restorePreviousApp: restorePreviousApp, onClosed: onClosed)
+        case .beginStopTap(let context, let token):
+            // 保持面板窗口仍为前台至结束单击发出，避免提前切回上一 App 导致前缀台校验拦截。
+            pendingClose = (panelOpenGeneration, restorePreviousApp, onClosed)
+            dispatchVoiceBegin(context: context, isTapStop: true, token: token)
+        case .waitForPendingStart, .waitForPendingStop:
+            pendingClose = (panelOpenGeneration, restorePreviousApp, onClosed)
+        }
+    }
+
+    private func finishClose(restorePreviousApp: Bool, onClosed: (() -> Void)?) {
+        pendingClose = nil
         panel?.orderOut(nil)
         if restorePreviousApp, let prev = previousApp, !prev.isTerminated {
             prev.activate()
@@ -173,6 +352,7 @@ final class JevCommandPanelController {
                   let prev = previousApp, !prev.isTerminated {
             prev.activate()
         }
+        onClosed?()
     }
 
     private func handleRemoteKey(_ key: RemoteKey) {
@@ -244,24 +424,104 @@ final class JevCommandPanelController {
         }
     }
 
-    private func submitCurrent(confirm: Bool) {
-        if autoVoiceActive {
-            autoVoiceActive = false
-            VoiceTrigger.end()
+    private func currentVoiceContext() -> VoiceTriggerContext {
+        resolveTriggerContext?()
+            ?? VoiceTriggerContext(processID: NSWorkspace.shared.frontmostApplication?.processIdentifier,
+                                   config: VoiceTriggerConfig())
+    }
+
+    private func startAutoVoice() {
+        let context = currentVoiceContext()
+        if case .begin(let started, let token) = voiceSession.start(context) {
+            dispatchVoiceBegin(context: started, isTapStop: false, token: token)
         }
+    }
+
+    private func triggerExternalVoice() {
+        let context = currentVoiceContext()
+        let resolver = resolveTriggerContext
+        let fallbackPID = context.processID
+        let request = VoiceTriggerRequest(
+            context: context,
+            currentProcess: { resolver?().processID ?? fallbackPID }
+        )
+        VoiceTrigger.begin(request)
+    }
+
+    private func stopAutoVoiceForSubmit() {
+        switch voiceSession.stop() {
+        case .none, .waitForPendingStart, .waitForPendingStop:
+            break
+        case .end(let keepTapOpen):
+            VoiceTrigger.end(keepTapOpen: keepTapOpen)
+        case .beginStopTap(let context, let token):
+            dispatchVoiceBegin(context: context, isTapStop: true, token: token)
+        }
+    }
+
+    private func dispatchVoiceBegin(context: VoiceTriggerContext, isTapStop: Bool, token: UInt64) {
+        let resolver = resolveTriggerContext
+        let fallbackPID = context.processID
+        let request = VoiceTriggerRequest(
+            context: context,
+            isTapStop: isTapStop,
+            currentProcess: { resolver?().processID ?? fallbackPID }
+        )
+        VoiceTrigger.begin(request) { [weak self] result in
+            Task { @MainActor in
+                self?.handleVoiceCompletion(token: token, result: result)
+            }
+        }
+    }
+
+    private func handleVoiceCompletion(token: UInt64, result: VoiceTriggerBeginResult) {
+        switch voiceSession.complete(token: token, result: result) {
+        case .none:
+            break
+        case .end(let keepTapOpen):
+            VoiceTrigger.end(keepTapOpen: keepTapOpen)
+        case .beginStopTap(let context, let stopToken):
+            dispatchVoiceBegin(context: context, isTapStop: true, token: stopToken)
+        case .finishStop(let cleanup):
+            switch cleanup {
+            case .none:
+                break
+            case .end(let keepTapOpen):
+                VoiceTrigger.end(keepTapOpen: keepTapOpen)
+            case .restoreIME(let config):
+                VoiceTrigger.scheduleRestoreIME(for: config)
+            }
+            if let close = pendingClose, close.openGeneration == panelOpenGeneration {
+                finishClose(restorePreviousApp: close.restorePreviousApp, onClosed: close.onClosed)
+            }
+        }
+    }
+
+    private func submitCurrent(confirm: Bool) {
+        guard let pollToken = submitPollGate.beginSubmit() else { return }
+        stopAutoVoiceForSubmit()
         dismissWork?.cancel()
         model.stageText = "正在等待语音上屏…"
-        waitForCommittedTextAndRoute(confirm: confirm, attempt: 0, lastText: model.query, stableTicks: 0)
+        waitForCommittedTextAndRoute(
+            confirm: confirm,
+            attempt: 0,
+            lastText: model.query,
+            stableTicks: 0,
+            pollToken: pollToken
+        )
     }
 
     /// 豆包输入法在松开触发键后通常需要 250~1500ms 才把最终文本提交到 TextField；
     /// 检测 NSTextInputClient.hasMarkedText() 只要输入法仍在整理/组合中就持续续命（最多 6s），
     /// 避免过早判空关窗导致晚到的文字串入背后窗口。
-    private func waitForCommittedTextAndRoute(confirm: Bool, attempt: Int, lastText: String, stableTicks: Int) {
+    private func waitForCommittedTextAndRoute(confirm: Bool, attempt: Int, lastText: String, stableTicks: Int, pollToken: UInt64) {
+        guard submitPollGate.isValid(pollToken), panel?.isVisible == true else { return }
         let isComposing = (NSApp.keyWindow?.firstResponder as? NSTextInputClient)?.hasMarkedText() ?? false
         let current = model.query.trimmingCharacters(in: .whitespacesAndNewlines)
         let nextStable = (!isComposing && !current.isEmpty && current == lastText) ? (stableTicks + 1) : 0
         if (!isComposing && !current.isEmpty && nextStable >= 2) || (!current.isEmpty && attempt >= 45) {
+            guard submitPollGate.isValid(pollToken) else { return }
+            submitPollGate.invalidate()
             model.phase = .routing
             model.stageText = "正在并发判决：DeepSeek / Gemini / OpenCode…"
             model.candidates = []
@@ -283,17 +543,22 @@ final class JevCommandPanelController {
             return
         }
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) { [weak self] in
-            guard let self, self.panel?.isVisible == true, self.model.phase == .idle else { return }
+            guard let self,
+                  self.submitPollGate.isValid(pollToken),
+                  self.panel?.isVisible == true,
+                  self.model.phase == .idle else { return }
             self.waitForCommittedTextAndRoute(
                 confirm: confirm,
                 attempt: attempt + 1,
                 lastText: current,
-                stableTicks: nextStable
+                stableTicks: nextStable,
+                pollToken: pollToken
             )
         }
     }
 
     private func executeCandidate(_ cand: JevCandidate) {
+        submitPollGate.invalidate()
         dismissWork?.cancel()
         model.phase = .routing
         model.stageText = "正在切换到 \(cand.label)…"

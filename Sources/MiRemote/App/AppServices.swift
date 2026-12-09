@@ -339,47 +339,125 @@ final class VoiceBridgeApp: ATVVBridgeDelegate {
     private let sink: PCMSink
     private let verbose: Bool
 
-    /// 配置位：GUI 主线程写、ATVV 队列读——锁保护（Bool 竞态读写是未定义行为，
-    /// 且会话中途切换会导致 stop 侧清理判断错位，见下方会话锁存）。
-    private let cfgLock = NSLock()
-    private var _routeRemoteAudio: Bool
-    private var _switchInput: Bool
-    private var _doubao: Bool
+    static let stopTailTimeout: DispatchTimeInterval = .seconds(3)
+    static let micRestoreRetryDelay: DispatchTimeInterval = .milliseconds(300)
+    static let micRestoreMaxRetries = 3
+    static let shutdownMicRestoreMaxRetries = 3
+    static let shutdownMicRestoreRetryDelayUs: useconds_t = 50_000
 
-    /// GUI 三模式原子切换，避免会话开始恰好夹在多个 Bool 写入之间而锁存混合状态。
-    func configureVoiceMode(routeRemoteAudio: Bool, switchInput: Bool, doubao: Bool) {
-        cfgLock.lock()
-        _routeRemoteAudio = routeRemoteAudio
-        _switchInput = switchInput
-        _doubao = doubao
-        cfgLock.unlock()
+    /// 跨队列生效的单击请求阀门：discardTap 立即作废，VoiceTrigger 队列发键前直接读锁复核。
+    private final class TapRequestGate: @unchecked Sendable {
+        private let lock = NSLock()
+        private var activeToken: UInt64?
+
+        func activate(_ token: UInt64) {
+            lock.withLock { activeToken = token }
+        }
+
+        func isActive(_ token: UInt64) -> Bool {
+            lock.withLock { activeToken == token }
+        }
+
+        func clear(_ token: UInt64) {
+            lock.withLock {
+                if activeToken == token { activeToken = nil }
+            }
+        }
+
+        func invalidate() {
+            lock.withLock { activeToken = nil }
+        }
     }
 
-    /// 会话锁存（cfgLock 保护）：一次语音会话实际执行过的操作。stop/结束只按锁存
-    /// 状态对称清理——会话中把模式切到 off/macMic 不能跳过已做操作的回滚。
+    /// ATVV 回调、设置更新和定时恢复共用同一队列，旧计时器不能踩到新会话。
+    let queue = DispatchQueue(label: "com.miremote.atvv", qos: .userInitiated)
+    private let queueKey = DispatchSpecificKey<Void>()
+    private var routeRemoteAudio = true
+    private var switchInput: Bool
+    private var triggerEnabled: Bool
+
+    func configureVoiceMode(routeRemoteAudio: Bool, switchInput: Bool, doubao: Bool) {
+        queue.sync {
+            let micRoutingChanged = (self.routeRemoteAudio && self.switchInput) != (routeRemoteAudio && switchInput)
+            let lostTrigger = triggerEnabled && !doubao
+            self.routeRemoteAudio = routeRemoteAudio
+            self.switchInput = switchInput
+            triggerEnabled = doubao
+            if lostTrigger { pendingTrigger = false }
+            if micRoutingChanged || lostTrigger {
+                let hadTap = discardTap()
+                if sessionRoutedRemoteAudio {
+                    sink.streamAborted()
+                    sessionRoutedRemoteAudio = false
+                }
+                if hadTap && sessionActive {
+                    stopTimeout?.cancel()
+                    stopTimeout = nil
+                    sessionActive = false
+                    triggered = false
+                    onVoiceActive?(false)
+                }
+                restoreMicrophone(allowRetry: true)
+                pendingMicSwitch = false
+            }
+        }
+    }
+
     private var sessionActive = false
     private var sessionRoutedRemoteAudio = false
-    private var sessionSwitchedMic = false
-    private var sessionDoubao = false
+    private var sessionID: UInt64 = 0
+    private var pendingMicSwitch = false
+    private var pendingTrigger = false
+    private var triggered = false
+    private var micEngaged = false
+    private var restoreWork: DispatchWorkItem?
+    private var tapTimeout: DispatchWorkItem?
+    private var stopTimeout: DispatchWorkItem?
+    private var tapSession = TapVoiceSession()
+    private let tapRequestGate = TapRequestGate()
 
     /// GUI 状态反馈钩子（ATVV 队列回调）。
     var onConnection: ((Bool, String?) -> Void)?
     var onVoiceActive: ((Bool) -> Void)?
-    /// GUI 注入：在一次语音会话开始时，按最近的前台 App 解析快捷键。
-    var resolveTriggerConfig: (() -> VoiceTriggerConfig)?
+    var resolveTriggerContext: () -> VoiceTriggerContext = {
+        VoiceTriggerContext(processID: nil, config: VoiceTriggerConfig())
+    }
+
+    struct VoiceIO {
+        var engageMic: (String) -> Bool = DefaultInput.engage
+        var restoreMic: () -> Bool = DefaultInput.restore
+        var begin: (VoiceTriggerRequest, @escaping (VoiceTriggerBeginResult) -> Void) -> Void = VoiceTrigger.begin
+        var end: (Bool) -> Void = VoiceTrigger.end
+        var cancel: () -> Void = VoiceTrigger.cancel
+        var shutdown: () -> Void = VoiceTrigger.shutdown
+    }
+
+    private let io: VoiceIO
+    private let schedule: (DispatchTimeInterval, DispatchWorkItem) -> Void
+    private let nowNs: () -> UInt64
+    private let shutdownSleep: (useconds_t) -> Void
 
     /// 语音会话期间默认麦克风的切换目标（前缀匹配；默认 BlackHole，配置可换）。
     private let micDeviceName: String
 
     init(outputName: String?, wavPath: String?, gainDB: Double, verbose: Bool,
          switchInput: Bool, doubao: Bool, micDeviceName: String = "BlackHole",
-         extraSink: PCMSink? = nil, sinkOverride: PCMSink? = nil) {
+         extraSink: PCMSink? = nil, sinkOverride: PCMSink? = nil, io: VoiceIO = VoiceIO(),
+         schedule: ((DispatchTimeInterval, DispatchWorkItem) -> Void)? = nil,
+         nowNs: @escaping () -> UInt64 = { DispatchTime.now().uptimeNanoseconds },
+         shutdownSleep: @escaping (useconds_t) -> Void = { usleep($0) }) {
         self.post = PCMPostprocessor(gainDB: gainDB)
         self.verbose = verbose
-        self._routeRemoteAudio = true
-        self._switchInput = switchInput
-        self._doubao = doubao
+        self.switchInput = switchInput
+        self.triggerEnabled = doubao
+        self.io = io
+        self.schedule = schedule ?? { [queue] delay, work in
+            queue.asyncAfter(deadline: .now() + delay, execute: work)
+        }
+        self.nowNs = nowNs
+        self.shutdownSleep = shutdownSleep
         self.micDeviceName = micDeviceName
+        queue.setSpecific(key: queueKey, value: ())
         if let sinkOverride {
             self.sink = sinkOverride
             return
@@ -404,140 +482,269 @@ final class VoiceBridgeApp: ATVVBridgeDelegate {
 
     func atvvDisconnected(error: String?) {
         log("断开连接\(error.map { ": \($0)" } ?? "")（自动重连中）")
-        // 断连可能先于 STOP。沿用语音结束路径清理本次会话，允许重连后的 START 读取新模式。
-        if cfgLock.withLock({ sessionActive }) { endVoiceSession(aborted: true) }
+        // 断连也可能发生在两次 tap 之间，此时 ATVV 已经收到 STOP。
+        endVoiceSession(aborted: true)
+        _ = discardTap()
+        restoreMicrophone(allowRetry: true)
         onConnection?(false, nil)
     }
 
     func atvvVoiceStarted() {
-        // 会话锁存：本会话按此刻的配置执行并记录实际做过的操作，
-        // 结束/stop 只按锁存值对称回滚（会话中途改配置不影响本会话清理）。
-        let session = { () -> (Bool, Bool, Bool)? in
-            cfgLock.lock(); defer { cfgLock.unlock() }
-            guard !sessionActive else { return nil }
-            sessionActive = true
-            sessionRoutedRemoteAudio = _routeRemoteAudio
-            sessionSwitchedMic = false   // 真正切换后才置位，见 atvvAudioFrame 的 pendingMicSwitch 分支
-            sessionDoubao = _doubao
-            triggered = false
-            return (_routeRemoteAudio, _switchInput, _doubao)
-        }()
-        guard let (wantAudio, wantSwitch, wantDoubao) = session else { return }
+        guard !sessionActive else { return }
+        stopTimeout?.cancel()
+        stopTimeout = nil
+        sessionID &+= 1
+        sessionActive = true
+        sessionRoutedRemoteAudio = routeRemoteAudio
+        // 零帧 START/STOP 抖动不发键、不改系统输入，也不取消已排队的恢复。
+        pendingMicSwitch = routeRemoteAudio && switchInput
+        pendingTrigger = triggerEnabled
+        triggered = false
 
         log("语音开始")
         onVoiceActive?(true)
-        let hadPendingMicRestore = restoreWork != nil
-        restoreWork?.cancel()
-        restoreWork = nil
-        // 抖动幽灵会话（有 START/STOP 但零音频帧）不做任何有副作用的操作：
-        // 麦克风切换和豆包触发一样，等第一个真实音频帧到达再执行——否则遥控器
-        // BLE START/STOP 每次抖动都会拿系统默认输入设备开刀一次，Bluetooth 耳机
-        // 据此重新协商音频 profile，每次都炸出一下可闻的杂音。
-        pendingMicSwitch = wantAudio && wantSwitch
-        pendingTrigger = wantDoubao
-        if hadPendingMicRestore && !pendingMicSwitch { DefaultInput.restore() }
-        if wantAudio {
+        if sessionRoutedRemoteAudio {
             decoder.reset(predictor: 0, stepIndex: 0)
             post.reset()
             sink.streamStarted(sampleRate: 16000)
         }
     }
 
-    private var restoreWork: DispatchWorkItem?
-    private var pendingMicSwitch = false
-    private var pendingTrigger = false
-    private var triggered = false
-
     func atvvVoiceStopped() {
         endVoiceSession(aborted: false)
     }
 
     private func endVoiceSession(aborted: Bool) {
+        guard sessionActive else { return }
+        stopTimeout?.cancel()
+        stopTimeout = nil
         log("语音结束")
         onVoiceActive?(false)
+        sessionActive = false
         pendingMicSwitch = false
         pendingTrigger = false
-        let (didRouteAudio, didSwitch, didDoubao, didTrigger): (Bool, Bool, Bool, Bool) = {
-            cfgLock.lock(); defer { cfgLock.unlock() }
-            let r = (sessionRoutedRemoteAudio, sessionSwitchedMic, sessionDoubao, triggered)
-            sessionActive = false
-            sessionRoutedRemoteAudio = false
-            sessionSwitchedMic = false
-            sessionDoubao = false
-            return r
-        }()
-        if didDoubao && didTrigger { VoiceTrigger.end() } // 只有真正触发过才停
-        if didSwitch {
-            // 延迟还原麦克风：给识别收尾留 1.2s，期间听到的是 BlackHole 静音而非环境音
-            let work = DispatchWorkItem {
-                DefaultInput.restore()
-                log("默认麦克风已还原")
-            }
-            restoreWork = work
-            DispatchQueue.global().asyncAfter(deadline: .now() + 1.2, execute: work)
-        }
-        if didRouteAudio {
+        if triggered { io.end(tapSession.isOpen) }
+        triggered = false
+        if !aborted && !tapSession.isOpen { scheduleMicrophoneRestore() }
+        if sessionRoutedRemoteAudio {
             if aborted {
                 sink.streamAborted()
             } else {
                 sink.streamStopped()
             }
         }
+        sessionRoutedRemoteAudio = false
     }
 
-    /// 服务停止兜底：语音会话仍在进行时按锁存状态强制收尾
-    ///（松开触发键、还原默认麦克风），防止 stop 后修饰键粘住/麦克风停在 BlackHole。
-    func forceEndSessionIfActive() {
-        let hadPendingMicRestore = restoreWork != nil
+    private func scheduleMicrophoneRestore() {
+        guard micEngaged && restoreWork == nil else { return }
+        // 给语音工具 1.2 秒收尾，期间默认输入保持在虚拟声卡。
+        let work = DispatchWorkItem { [weak self] in
+            self?.restoreMicrophone(allowRetry: true)
+        }
+        restoreWork = work
+        schedule(.milliseconds(1_200), work)
+    }
+
+    private func restoreMicrophone(allowRetry: Bool = false,
+                                   remainingRetries: Int = VoiceBridgeApp.micRestoreMaxRetries) {
         restoreWork?.cancel()
         restoreWork = nil
-        pendingMicSwitch = false
-        pendingTrigger = false
-        let (active, didRouteAudio, didSwitch): (Bool, Bool, Bool) = {
-            cfgLock.lock(); defer { cfgLock.unlock() }
-            let r = (sessionActive, sessionRoutedRemoteAudio, sessionSwitchedMic)
-            sessionActive = false
-            sessionRoutedRemoteAudio = false
-            sessionSwitchedMic = false
-            sessionDoubao = false
-            return r
-        }()
-        if active {
-            log("服务停止：语音会话仍在进行，强制收尾")
-            onVoiceActive?(false)
-            if didRouteAudio { sink.streamStopped() }
+        guard micEngaged else { return }
+        if io.restoreMic() {
+            micEngaged = false
+            return
         }
-        // 即使 ATVV 已先发 VoiceStopped，普通 end 仍可能在等待最短按住/去抖；
-        // 服务停止必须无条件取消延迟并同步补 keyUp/恢复输入法。
-        VoiceTrigger.shutdown()
-        if didSwitch || hadPendingMicRestore {
-            DefaultInput.restore()
+        guard allowRetry, remainingRetries > 0 else { return }
+        let work = DispatchWorkItem { [weak self] in
+            self?.restoreMicrophone(allowRetry: true, remainingRetries: remainingRetries - 1)
         }
+        restoreWork = work
+        schedule(Self.micRestoreRetryDelay, work)
+    }
+
+    @discardableResult
+    private func discardTap() -> Bool {
+        tapTimeout?.cancel()
+        tapTimeout = nil
+        tapRequestGate.invalidate()
+        let wasOpen = tapSession.reset()
+        if wasOpen { io.cancel() }
+        return wasOpen
+    }
+
+    private func restoreMicrophoneSynchronously(maxRetries: Int) -> Bool {
+        restoreWork?.cancel()
+        restoreWork = nil
+        guard micEngaged else { return true }
+        for attempt in 0...maxRetries {
+            if attempt > 0 { shutdownSleep(Self.shutdownMicRestoreRetryDelayUs) }
+            // 每次重试均通过 DefaultInput.restore 重新读取当前默认输入，若用户已改选则不覆盖并返回 true。
+            if io.restoreMic() {
+                micEngaged = false
+                return true
+            }
+        }
+        log("退出时恢复默认输入失败（已重试 \(maxRetries) 次），请检查系统默认麦克风是否仍停留在 \(micDeviceName)")
+        return false
+    }
+
+    /// 先排空 ATVV 回调，再在生命周期线程同步清理触发键。返回默认输入是否已安全归还（或确认用户改选）。
+    @discardableResult
+    func forceEndSessionIfActive() -> Bool {
+        let micRestored = queue.sync { () -> Bool in
+            endVoiceSession(aborted: false)
+            _ = discardTap()
+            return restoreMicrophoneSynchronously(maxRetries: Self.shutdownMicRestoreMaxRetries)
+        }
+        io.shutdown()
+        return micRestored
     }
 
     func atvvAudioFrame(_ frame: Data, sync: (predictor: Int16, stepIndex: Int)?) {
-        if pendingMicSwitch {
+        guard sessionActive else { return }
+        if pendingMicSwitch || pendingTrigger {
+            let context = pendingTrigger ? resolveTriggerContext() : nil
+            let decision = context.map { tapSession.press($0, nowNs: nowNs()) }
+            if pendingMicSwitch && (decision?.canSwitchMic ?? true) {
+                restoreWork?.cancel()
+                restoreWork = nil
+                if io.engageMic(micDeviceName) {
+                    micEngaged = true
+                    log("默认麦克风 → \(micDeviceName)")
+                } else {
+                    log("切换默认麦克风失败（未找到 \(micDeviceName)*，未装虚拟声卡？）")
+                }
+            }
             pendingMicSwitch = false
-            let engaged = DefaultInput.engage(deviceName: micDeviceName)
-            cfgLock.lock(); sessionSwitchedMic = engaged; cfgLock.unlock()
-            log(engaged
-                ? "默认麦克风 → \(micDeviceName)"
-                : "切换默认麦克风失败（未找到 \(micDeviceName)*，未装虚拟声卡？语音出字不可用，按键功能不受影响）")
-        }
-        if pendingTrigger {
             pendingTrigger = false
-            cfgLock.lock(); triggered = true; cfgLock.unlock()
-            VoiceTrigger.begin(config: resolveTriggerConfig?())
+            if let decision { trigger(decision, processID: context?.processID) }
         }
-        let shouldRouteAudio: Bool = {
-            cfgLock.lock(); defer { cfgLock.unlock() }
-            return sessionRoutedRemoteAudio
-        }()
-        guard shouldRouteAudio else { return }
+        guard sessionRoutedRemoteAudio else { return }
         if let sync {
             decoder.reset(predictor: sync.predictor, stepIndex: sync.stepIndex)
         }
         sink.write(post.process(decoder.decode(frame)))
+    }
+
+    private func onQueue(_ body: @escaping () -> Void) {
+        if DispatchQueue.getSpecific(key: queueKey) != nil {
+            body()
+        } else {
+            queue.async(execute: body)
+        }
+    }
+
+    private func armTapTimeout() {
+        tapTimeout?.cancel()
+        let work = DispatchWorkItem { [weak self] in
+            guard let self else { return }
+            self.tapTimeout = nil
+            self.endVoiceSession(aborted: true)
+            _ = self.discardTap()
+            self.restoreMicrophone(allowRetry: true)
+            log("单击录音已超时，清理 MiRemote 会话")
+        }
+        tapTimeout = work
+        schedule(.seconds(TapVoiceSession.timeoutSeconds), work)
+    }
+
+    private func armStopTimeout(for expectedSessionID: UInt64) {
+        stopTimeout?.cancel()
+        let work = DispatchWorkItem { [weak self] in
+            guard let self, self.sessionActive, self.sessionID == expectedSessionID else { return }
+            self.stopTimeout = nil
+            self.endVoiceSession(aborted: true)
+            log("单击结束未收到 STOP，已自动收尾语音流")
+        }
+        stopTimeout = work
+        schedule(Self.stopTailTimeout, work)
+    }
+
+    private func trigger(_ decision: TapVoiceSession.Press, processID: pid_t?) {
+        switch decision {
+        case .ignored:
+            return
+        case .blockedByForeground:
+            log("单击录音仍绑定发起 App，请切回后再按语音键")
+            return
+        case .startTap(let config, let token):
+            startTapTrigger(config, processID: processID, token: token, isStop: false)
+        case .stopTap(let config, let token):
+            startTapTrigger(config, processID: processID, token: token, isStop: true)
+        case .other(let config):
+            beginTrigger(config, processID: processID, isTapStop: false, isValid: { true }) { _ in }
+            triggered = true
+        }
+    }
+
+    private func startTapTrigger(_ config: VoiceTriggerConfig, processID: pid_t?,
+                                 token: UInt64, isStop: Bool) {
+        let pressSessionID = sessionID
+        tapRequestGate.activate(token)
+        beginTrigger(config, processID: processID, isTapStop: isStop,
+                     isValid: { [tapRequestGate] in tapRequestGate.isActive(token) }) { [weak self] result in
+            self?.onQueue {
+                self?.handleTapResult(token: token, result: result, pressSessionID: pressSessionID)
+            }
+        }
+    }
+
+    private func handleTapResult(token: UInt64, result: VoiceTriggerBeginResult, pressSessionID: UInt64) {
+        tapRequestGate.clear(token)
+        switch tapSession.confirm(token: token, result: result) {
+        case .started:
+            // 超时从开始键实际发出后开始，遥控器漏发 STOP 也能清理。
+            armTapTimeout()
+            if sessionActive && sessionID == pressSessionID {
+                triggered = true
+            } else {
+                io.end(true)
+            }
+        case .startRejected(let needsRelease):
+            if needsRelease {
+                io.end(false)
+            }
+            restoreMicrophone(allowRetry: true)
+            if sessionActive && sessionID == pressSessionID {
+                if sessionRoutedRemoteAudio {
+                    sink.streamAborted()
+                    sessionRoutedRemoteAudio = false
+                }
+                armStopTimeout(for: pressSessionID)
+            }
+        case .stopped:
+            tapTimeout?.cancel()
+            tapTimeout = nil
+            io.end(false)
+            // 1.2 秒窗口从结束键实际发出后开始计算，避免被切换输入法耗时吞掉。
+            scheduleMicrophoneRestore()
+            if sessionActive && sessionID == pressSessionID {
+                armStopTimeout(for: pressSessionID)
+            }
+        case .stopRejected(let needsRelease):
+            if needsRelease {
+                io.end(true)
+            }
+            log(needsRelease ? "单击结束快捷键发键失败，已补松并保留原会话" : "单击结束快捷键被前台切换拦截，保留原会话")
+            if sessionActive && sessionID == pressSessionID {
+                armStopTimeout(for: pressSessionID)
+            }
+        case .stale:
+            return
+        }
+    }
+
+    private func beginTrigger(_ config: VoiceTriggerConfig, processID: pid_t?,
+                              isTapStop: Bool, isValid: @escaping () -> Bool,
+                              completion: @escaping (VoiceTriggerBeginResult) -> Void) {
+        let request = VoiceTriggerRequest(
+            context: VoiceTriggerContext(processID: processID, config: config),
+            isTapStop: isTapStop,
+            isValid: isValid,
+            currentProcess: { [resolveTriggerContext] in resolveTriggerContext().processID }
+        )
+        io.begin(request, completion)
     }
 }
 
@@ -681,21 +888,26 @@ private final class VoiceRuleStore: @unchecked Sendable {
     private let lock = NSLock()
     private var rules: [String: VoiceTriggerRule]?
     private var bundleID: String?
+    private var processID: pid_t?
 
     func update(config: MappingConfig) {
-        lock.lock(); rules = config.voiceProfiles; lock.unlock()
+        lock.withLock { rules = config.voiceProfiles }
     }
 
-    func update(bundleID: String?) {
-        lock.lock(); self.bundleID = bundleID; lock.unlock()
+    func update(application: NSRunningApplication?) {
+        lock.withLock {
+            processID = application?.processIdentifier
+            if let application, application.processIdentifier != ProcessInfo.processInfo.processIdentifier {
+                bundleID = application.bundleIdentifier
+            }
+        }
     }
 
-    func resolve() -> VoiceTriggerConfig {
-        lock.lock()
-        let snapshotRules = rules
-        let snapshotBundle = bundleID
-        lock.unlock()
-        return VoiceTriggerRouting.resolve(snapshotRules, bundleID: snapshotBundle)
+    func resolve(perApp: Bool, fallback: VoiceTriggerConfig) -> VoiceTriggerContext {
+        lock.withLock {
+            let config = perApp ? VoiceTriggerRouting.resolve(rules, bundleID: bundleID) : fallback
+            return VoiceTriggerContext(processID: processID, config: config)
+        }
     }
 }
 
@@ -770,7 +982,7 @@ final class AppServices {
         if !options.outputExplicit, let dev = settings.voiceOutputDevice {
             options.outputName = dev
         }
-        VoiceTrigger.config = Self.startupVoiceTriggerConfig(
+        let triggerConfig = Self.startupVoiceTriggerConfig(
             globalRule: preloaded?.voiceProfiles?["global"],
             cliKey: options.cliTriggerKey,
             cliMode: options.cliTriggerMode,
@@ -784,7 +996,11 @@ final class AppServices {
                                   doubao: options.doubao,
                                   micDeviceName: settings.voiceOutputDevice ?? "BlackHole",
                                   extraSink: options.levelSink)
-        bridge = ATVVBridge(delegate: voiceApp)
+        bridge = ATVVBridge(delegate: voiceApp, queue: voiceApp.queue)
+        let perAppVoiceRouting = options.keys && options.perAppVoiceRouting
+        voiceApp.resolveTriggerContext = { [voiceRuleStore] in
+            voiceRuleStore.resolve(perApp: perAppVoiceRouting, fallback: triggerConfig)
+        }
         health.log = { log("健康 \($0)") }
         voiceApp.onConnection = { [weak health] connected, _ in
             health?.setBLEConnected(connected)
@@ -804,19 +1020,18 @@ final class AppServices {
             source.resume()
             return source
         }
+        let workspace = NSWorkspace.shared
+        workspaceObservers.append(workspace.notificationCenter.addObserver(
+            forName: NSWorkspace.didActivateApplicationNotification, object: nil, queue: nil
+        ) { [weak voiceRuleStore] note in
+            let application = note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication
+            voiceRuleStore?.update(application: application)
+        })
+        voiceRuleStore.update(application: workspace.frontmostApplication)
         if options.keys {
             let config = loadOrCreateConfig(at: options.configPath)
             voiceRuleStore.update(config: config)
             let km = KeyMapperApp(config: config, verbose: options.verbose)
-            voiceRuleStore.update(bundleID: km.lastExternalApplication?.bundleIdentifier)
-            km.onActiveApplication = { [weak voiceRuleStore] bundleID in
-                voiceRuleStore?.update(bundleID: bundleID)
-            }
-            if options.perAppVoiceRouting {
-                voiceApp.resolveTriggerConfig = { [weak voiceRuleStore] in
-                    voiceRuleStore?.resolve() ?? VoiceTriggerConfig()
-                }
-            }
             // app_mru_back 动作出口：切到 MRU 栈里的上一个外部 App（P6 核心侧）。
             ActionRunner.onAppMRUBack = { [weak km] in km?.activateMRUBack() }
             ActionRunner.onJevNextPending = { [weak self] in self?.handleJevNextPending() }
@@ -872,7 +1087,7 @@ final class AppServices {
         // 先同步排空 ATVV 队列，再从生命周期线程收尾 VoiceBridgeApp；否则首帧回调
         // 可在 forceEnd 之后重新 begin，CLI 紧接 exit 时还会截断 BLE teardown。
         bridge.stopAndWait()
-        voiceApp.forceEndSessionIfActive()   // 同步松触发键、还原输入法/麦克风
+        let micRestored = voiceApp.forceEndSessionIfActive()   // 同步松触发键、还原输入法/麦克风
         // observer / 回调解除：旧服务对象可释放，重新 start 不叠加回调。
         let wsnc = NSWorkspace.shared.notificationCenter
         workspaceObservers.forEach { wsnc.removeObserver($0) }
@@ -883,8 +1098,11 @@ final class AppServices {
         ActionRunner.onJevVoiceCommand = nil
         // shell 动作派生的活动进程组：TERM→KILL 清扫，超时承诺随服务生命周期兑现。
         ShellProcessRegistry.shared.terminateAll()
+        if !micRestored {
+            log("服务停止完成，但默认输入设备未能恢复")
+        }
         log("服务已停止")
-        return restored
+        return restored && micRestored
     }
 
     /// 热加载映射配置（UI 写回 config.json 后调用）。
