@@ -201,19 +201,25 @@ struct VoiceTriggerStateMachine {
     enum EndDecision: Equatable {
         case scheduleHoldRelease
         case emitAndRestore(Action)
+        case emitOnly(Action)
         case restoreOnly
         case none
     }
 
-    private var sessionConfig: VoiceTriggerConfig?
+    private enum Session: Equatable {
+        case active(VoiceTriggerConfig)
+        case pendingRelease(VoiceTriggerConfig)
+    }
+
+    private var session: Session?
 
     mutating func begin(config: VoiceTriggerConfig) -> BeginResult {
-        if sessionConfig == config, config.mode != .tap {
+        if case .active(let activeConfig) = session, activeConfig == config, config.mode != .tap {
             return BeginResult(cleanupBeforeStart: nil, emission: .none)
         }
 
         let cleanup = shutdown()
-        sessionConfig = config
+        session = .active(config)
         let emission: Emission = switch config.mode {
         case .hold: .keyDown
         case .tap: .tap
@@ -222,32 +228,52 @@ struct VoiceTriggerStateMachine {
         return BeginResult(cleanupBeforeStart: cleanup, emission: emission)
     }
 
+    /// begin 在发键前取消或发键失败时回收状态；若按键已按下但抬起失败，保留松键收尾等待释放。
+    mutating func rollbackBegin(keyRemainsDown: Bool) {
+        guard case .active(let config) = session else { return }
+        session = keyRemainsDown ? .pendingRelease(config) : nil
+    }
+
     mutating func end(keepTapOpen: Bool) -> EndDecision {
-        guard let config = sessionConfig else { return .none }
-        switch config.mode {
-        case .hold:
-            return .scheduleHoldRelease
-        case .tap:
-            sessionConfig = nil
-            return !keepTapOpen && config.imeBundlePrefix != nil ? .restoreOnly : .none
-        case .double:
-            sessionConfig = nil
-            return .emitAndRestore(Action(config: config, emission: .tap))
+        guard let session else { return .none }
+        switch session {
+        case .pendingRelease(let config):
+            self.session = nil
+            if config.mode == .tap && keepTapOpen {
+                return .emitOnly(Action(config: config, emission: .keyUp))
+            }
+            return .emitAndRestore(Action(config: config, emission: .keyUp))
+        case .active(let config):
+            switch config.mode {
+            case .hold:
+                return .scheduleHoldRelease
+            case .tap:
+                self.session = nil
+                return !keepTapOpen && config.imeBundlePrefix != nil ? .restoreOnly : .none
+            case .double:
+                self.session = nil
+                return .emitAndRestore(Action(config: config, emission: .tap))
+            }
         }
     }
 
     mutating func completeHoldRelease() -> Action? {
-        guard sessionConfig?.mode == .hold else { return nil }
+        guard case .active(let config) = session, config.mode == .hold else { return nil }
         return shutdown()
     }
 
     mutating func shutdown() -> Action? {
-        guard let config = sessionConfig else { return nil }
-        sessionConfig = nil
-        switch config.mode {
-        case .hold: return Action(config: config, emission: .keyUp)
-        case .tap: return nil
-        case .double: return Action(config: config, emission: .tap)
+        guard let session else { return nil }
+        self.session = nil
+        switch session {
+        case .pendingRelease(let config):
+            return Action(config: config, emission: .keyUp)
+        case .active(let config):
+            switch config.mode {
+            case .hold: return Action(config: config, emission: .keyUp)
+            case .tap: return nil
+            case .double: return Action(config: config, emission: .tap)
+            }
         }
     }
 }
@@ -260,10 +286,45 @@ struct VoiceTriggerExecutor {
         case emitFailed
     }
 
+    enum EmitResult: Equatable {
+        case succeeded
+        case failedCleanly
+        case failedWithKeyDown
+    }
+
     enum Outcome: Equatable {
         case skipped
         case emitted(VoiceTriggerStateMachine.Emission)
         case rejected(Rejection, restoreIME: Bool)
+    }
+
+    static func emit(
+        _ emission: VoiceTriggerStateMachine.Emission,
+        config: VoiceTriggerConfig,
+        post: (_ down: Bool, _ config: VoiceTriggerConfig) -> Bool,
+        sleep: (useconds_t) -> Void = { usleep($0) }
+    ) -> EmitResult {
+        func tap() -> EmitResult {
+            guard post(true, config) else { return .failedCleanly }
+            sleep(25_000)
+            return post(false, config) ? .succeeded : .failedWithKeyDown
+        }
+
+        switch emission {
+        case .none:
+            return .failedCleanly
+        case .keyDown:
+            return post(true, config) ? .succeeded : .failedCleanly
+        case .keyUp:
+            return post(false, config) ? .succeeded : .failedCleanly
+        case .tap:
+            return tap()
+        case .doubleTap:
+            let first = tap()
+            guard first == .succeeded else { return first }
+            sleep(80_000)
+            return tap()
+        }
     }
 
     static func runBegin(
@@ -272,7 +333,7 @@ struct VoiceTriggerExecutor {
         bumpRestoreGeneration: () -> Void,
         switchIME: (VoiceTriggerConfig) -> Void,
         restoreIME: (VoiceTriggerConfig) -> Void,
-        emit: (VoiceTriggerStateMachine.Emission, VoiceTriggerConfig) -> Bool
+        emit: (VoiceTriggerStateMachine.Emission, VoiceTriggerConfig) -> EmitResult
     ) -> Outcome {
         guard request.isValid() else { return .rejected(.invalidated, restoreIME: false) }
         let cfg = request.context.config
@@ -290,24 +351,31 @@ struct VoiceTriggerExecutor {
         }
         // 切输入法期间会话可能已被 discardTap 清理，发键前必须复核请求是否仍有效。
         guard request.isValid() else {
-            _ = machine.end(keepTapOpen: false)
+            machine.rollbackBegin(keyRemainsDown: false)
             return .rejected(.invalidated, restoreIME: false)
         }
         // 输入法准备可能已等待一段时间，发全局单击前重新检查前台进程。
         if cfg.mode == .tap, request.currentProcess() != request.context.processID {
-            _ = machine.end(keepTapOpen: false)
+            machine.rollbackBegin(keyRemainsDown: false)
             // 结束请求被拒绝时原单击会话仍保持打开，不能提前切走正在使用的输入法。
             let shouldRestoreIME = !request.isTapStop
             if shouldRestoreIME { restoreIME(cfg) }
             return .rejected(.foregroundMismatch, restoreIME: shouldRestoreIME)
         }
-        guard emit(result.emission, cfg) else {
-            _ = machine.end(keepTapOpen: false)
+        switch emit(result.emission, cfg) {
+        case .succeeded:
+            return .emitted(result.emission)
+        case .failedCleanly:
+            machine.rollbackBegin(keyRemainsDown: false)
+            let shouldRestoreIME = !request.isTapStop
+            if shouldRestoreIME { restoreIME(cfg) }
+            return .rejected(.emitFailed, restoreIME: shouldRestoreIME)
+        case .failedWithKeyDown:
+            machine.rollbackBegin(keyRemainsDown: true)
             let shouldRestoreIME = !request.isTapStop
             if shouldRestoreIME { restoreIME(cfg) }
             return .rejected(.emitFailed, restoreIME: shouldRestoreIME)
         }
-        return .emitted(result.emission)
     }
 }
 
@@ -404,25 +472,10 @@ enum VoiceTrigger {
         return true
     }
 
-    private static func tap(_ cfg: VoiceTriggerConfig) -> Bool {
-        guard post(down: true, config: cfg) else { return false }
-        usleep(25_000)
-        return post(down: false, config: cfg)
-    }
-
     @discardableResult
-    private static func emit(_ emission: VoiceTriggerStateMachine.Emission, config cfg: VoiceTriggerConfig) -> Bool {
-        switch emission {
-        case .none: return false
-        case .keyDown: return post(down: true, config: cfg)
-        case .keyUp: return post(down: false, config: cfg)
-        case .tap: return tap(cfg)
-        case .doubleTap:
-            let first = tap(cfg)
-            usleep(80_000)
-            let second = tap(cfg)
-            return first && second
-        }
+    private static func emit(_ emission: VoiceTriggerStateMachine.Emission,
+                             config cfg: VoiceTriggerConfig) -> VoiceTriggerExecutor.EmitResult {
+        VoiceTriggerExecutor.emit(emission, config: cfg, post: post)
     }
 
     // MARK: - 对外接口（异步，不阻塞 BLE queue）
@@ -488,6 +541,8 @@ enum VoiceTrigger {
             case .emitAndRestore(let action):
                 emit(action.emission, config: action.config)
                 restoreIMEIfNeeded(action.config)
+            case .emitOnly(let action):
+                emit(action.emission, config: action.config)
             case .restoreOnly:
                 scheduleIMERestore()
             case .none:
