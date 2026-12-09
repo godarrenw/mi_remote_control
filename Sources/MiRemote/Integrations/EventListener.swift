@@ -9,10 +9,12 @@ import os
 /// 协议样例：{"event":"waiting_approval","source":"claude-code","session":"abc","cwd":"/p","message":"..."}
 /// 未知字段忽略；未知 event / 解析失败 → 丢弃。
 struct AgentEvent: Equatable {
-    enum Kind: String {
+    enum Kind: String, Codable {
         case waitingApproval = "waiting_approval"
         case agentDone       = "agent_done"
         case agentNeedsInput = "agent_needs_input"
+        case unreviewedDone  = "unreviewed_done"
+        case markReviewed    = "mark_reviewed"
         /// 第二实例（用户再次打开 .app）请求主实例弹出设置窗口（菜单栏优先形态的兜底入口）。
         case showUI          = "show_ui"
     }
@@ -26,7 +28,8 @@ struct AgentEvent: Equatable {
     static func parse(line: String) -> AgentEvent? {
         guard let data = line.data(using: .utf8),
               let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-              let kind = (obj["event"] as? String).flatMap(Kind.init(rawValue:))
+              let kind = (obj["event"] as? String).flatMap(Kind.init(rawValue:)),
+              kind != .unreviewedDone
         else { return nil }
         return AgentEvent(kind: kind,
                           source: obj["source"] as? String ?? "",
@@ -36,13 +39,21 @@ struct AgentEvent: Equatable {
     }
 }
 
-/// 「哪个会话在等批准/输入」——供未来 UI 徽标与会话切换消费。
-struct PendingSession: Equatable {
+/// 「哪个会话在等批准/输入或已完成待审」——供 UI 徽标、会话切换与外部工具（inbox.json）消费。
+struct PendingSession: Codable, Equatable {
     let session: String
     let cwd: String
     let message: String
     let kind: AgentEvent.Kind
     let since: Date
+    var source: String = ""
+}
+
+/// 持久化到 inbox.json 的统一收件箱快照，供 jev-router 等外部工具查询队列。
+struct InboxSnapshot: Codable, Equatable {
+    let updatedAt: Date
+    let next: PendingSession?
+    let items: [PendingSession]
 }
 
 // MARK: - EventListener（Unix domain socket，JSON 行协议）
@@ -63,6 +74,12 @@ final class EventListener: @unchecked Sendable {
             .appendingPathComponent("events.sock").path
     }
 
+    static func inboxPath() -> String {
+        FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
+            .appendingPathComponent("MiRemote", isDirectory: true)
+            .appendingPathComponent("inbox.json").path
+    }
+
     /// 空闲超时：连接建立后迟迟不发数据/不关闭（如恶意/挂死客户端）即强制收尾。
     static let idleTimeout: TimeInterval = 10
     /// 并发连接上限：超过直接拒绝（发信端是一次一行的 nc 语义，正常永远到不了）。
@@ -76,9 +93,12 @@ final class EventListener: @unchecked Sendable {
 
     /// 监听 socket 路径（默认生产路径；测试可注入临时路径）。
     private let path: String
+    /// 可选 inbox.json 持久化路径（nil = 不落盘，避免自测污染真实用户目录）。
+    private let inboxPath: String?
 
-    init(path: String = EventListener.socketPath()) {
+    init(path: String = EventListener.socketPath(), inboxPath: String? = nil) {
         self.path = path
+        self.inboxPath = inboxPath
     }
 
     private let pending = OSAllocatedUnfairLock(initialState: [PendingSession]())
@@ -101,19 +121,111 @@ final class EventListener: @unchecked Sendable {
     }
     private var connections: [Int32: Connection] = [:]
 
-    var pendingApprovals: [PendingSession] { pending.withLock { $0 } }
+    /// 正在等待批准或输入的活跃会话（不含 unreviewedDone）。
+    var pendingApprovals: [PendingSession] {
+        pending.withLock { $0.filter { $0.kind == .waitingApproval || $0.kind == .agentNeedsInput } }
+    }
 
-    /// 事件 → 等待列表维护（纯状态机，self-test 直接测）：
-    /// waiting_approval / agent_needs_input 按 session 去重更新；agent_done 移除该 session。
-    func track(_ event: AgentEvent) {
-        guard event.kind != .showUI else { return }   // UI 唤起信号，不进等待列表
+    /// 完整收件箱队列（含未审阅的已完成会话）。
+    var inboxItems: [PendingSession] { pending.withLock { $0 } }
+
+    /// 按优先级取下一条待处理会话：waitingApproval / agentNeedsInput 优先于 unreviewedDone。
+    /// 若传入当前正在查看的工作区 ID/路径，则跳过当前工作区，避免第一下按电源键停在原地。
+    func nextPending(excludingWorktreeID: String? = nil, excludingPath: String? = nil) -> PendingSession? {
         pending.withLock { list in
-            list.removeAll { $0.session == event.session }
-            if event.kind != .agentDone {
-                list.append(PendingSession(session: event.session, cwd: event.cwd,
-                                           message: event.message, kind: event.kind, since: Date()))
-            }
+            let filtered = list.filter { !Self.matchesWorktree($0.cwd, id: excludingWorktreeID, path: excludingPath) }
+            return Self.pickNext(from: filtered)
         }
+    }
+
+    /// 清除当前正在查看工作区的所有已读/已完成收件箱条目。
+    func markReviewedForWorktree(id: String?, path: String?) {
+        let snapshot = pending.withLock { list -> [PendingSession]? in
+            let before = list.count
+            list.removeAll { Self.matchesWorktree($0.cwd, id: id, path: path) }
+            return list.count != before ? list : nil
+        }
+        if let snapshot {
+            inboxWriteQueue.sync { persistInbox(snapshot) }
+        }
+    }
+
+    private static func matchesWorktree(_ cwd: String, id: String?, path: String?) -> Bool {
+        if let id, !id.isEmpty, cwd == id { return true }
+        if let path, !path.isEmpty, cwd == path { return true }
+        return false
+    }
+
+    /// 将指定会话标记为已审阅并从收件箱移除；返回是否确实移除了条目。
+    /// 串行化 inbox.json 落盘，避免 socket 队列与 ActionRunner 后台队列乱序覆盖。
+    private let inboxWriteQueue = DispatchQueue(label: "com.miremote.inbox-persist")
+
+    @discardableResult
+    func markReviewed(session: String) -> Bool {
+        let (removed, snapshot) = pending.withLock { list -> (Bool, [PendingSession]?) in
+            let before = list.count
+            list.removeAll { $0.session == session }
+            if list.count != before {
+                return (true, list)
+            }
+            return (false, nil)
+        }
+        if let snapshot {
+            inboxWriteQueue.sync { persistInbox(snapshot) }
+        }
+        return removed
+    }
+
+    /// 事件 → 收件箱状态机（纯状态机，self-test 直接测）：
+    /// - waiting_approval / agent_needs_input：按 session 去重更新；
+    /// - agent_done：转为 unreviewed_done 保留在队列中等待晨间/人工审阅（若原会话有 cwd/source 则继承）；
+    /// - mark_reviewed：从队列移除。
+    func track(_ event: AgentEvent) {
+        guard event.kind != .showUI else { return }   // UI 唤起信号，不进收件箱
+        if event.kind == .markReviewed {
+            markReviewed(session: event.session)
+            return
+        }
+        let snapshot = pending.withLock { list -> [PendingSession] in
+            let existing = list.first { $0.session == event.session }
+            list.removeAll { $0.session == event.session }
+            if event.kind == .agentDone {
+                let cwd = event.cwd.isEmpty ? (existing?.cwd ?? "") : event.cwd
+                let source = event.source.isEmpty ? (existing?.source ?? "") : event.source
+                let msg = event.message.isEmpty ? (existing?.message ?? "") : event.message
+                list.append(PendingSession(session: event.session, cwd: cwd,
+                                           message: msg, kind: .unreviewedDone,
+                                           since: Date(), source: source))
+            } else {
+                list.append(PendingSession(session: event.session, cwd: event.cwd,
+                                           message: event.message, kind: event.kind,
+                                           since: Date(), source: event.source))
+            }
+            return list
+        }
+        inboxWriteQueue.sync { persistInbox(snapshot) }
+    }
+
+    private static func pickNext(from list: [PendingSession]) -> PendingSession? {
+        // 跳过 Orca CLI 无法激活的 folder: 后台 Bot 队列，并按最新完成时间倒序优先（如刚跑完的 letter）
+        let activatable = list.filter { !$0.cwd.hasPrefix("folder:") }
+        if let urgent = activatable.last(where: { $0.kind == .waitingApproval || $0.kind == .agentNeedsInput }) {
+            return urgent
+        }
+        return activatable.last(where: { $0.kind == .unreviewedDone })
+    }
+
+    private func persistInbox(_ list: [PendingSession]) {
+        guard let inboxPath else { return }
+        let url = URL(fileURLWithPath: inboxPath)
+        try? FileManager.default.createDirectory(at: url.deletingLastPathComponent(),
+                                                 withIntermediateDirectories: true)
+        let snapshot = InboxSnapshot(updatedAt: Date(), next: Self.pickNext(from: list), items: list)
+        let enc = JSONEncoder()
+        enc.dateEncodingStrategy = .iso8601
+        enc.outputFormatting = [.prettyPrinted, .sortedKeys]
+        guard let data = try? enc.encode(snapshot) else { return }
+        try? data.write(to: url, options: .atomic)
     }
 
     private static func setCloexecNonblock(_ fd: Int32) {
@@ -159,6 +271,7 @@ final class EventListener: @unchecked Sendable {
         source.setCancelHandler { close(fd) }   // fd 只在取消完成后关闭
         source.resume()
         acceptSource = source
+        persistInbox(pending.withLock { $0 })
         log?("事件监听已启动：\(path)")
     }
 
@@ -252,7 +365,9 @@ enum AgentNotifier {
         switch event.kind {
         case .waitingApproval: return ("Claude 在等你批准\(where_)", event.message)
         case .agentNeedsInput: return ("Claude 需要你输入\(where_)", event.message)
-        case .agentDone:       return ("任务完成\(where_)", event.message)
+        case .agentDone, .unreviewedDone:
+            return ("任务完成\(where_)", event.message)
+        case .markReviewed:    return ("MiRemote", "已审阅会话")
         case .showUI:          return ("MiRemote", "打开设置窗口")
         }
     }
@@ -261,13 +376,12 @@ enum AgentNotifier {
     /// NSInternalInconsistencyException（Swift 不可捕获），因此严格按打包态分流：
     /// .app → 系统通知 + 提示音；裸二进制 → NSSound 提示音 + 日志。
     static func notify(_ event: AgentEvent, log: ((String) -> Void)? = nil) {
-        guard event.kind != .showUI else { return }   // 由 GUI 层消费，不发通知
+        guard event.kind != .showUI && event.kind != .markReviewed else { return }   // 内部控制信号，不发通知
         let (title, body) = describe(event)
         log?("Agent 事件：\(title)\(body.isEmpty ? "" : " — \(body)")")
-        playSound(for: event.kind)
         guard Bundle.main.bundleURL.pathExtension == "app" else { return }
         let center = UNUserNotificationCenter.current()
-        center.requestAuthorization(options: [.alert, .sound]) { granted, _ in
+        center.requestAuthorization(options: [.alert]) { granted, _ in
             guard granted else { return }
             let content = UNMutableNotificationContent()
             content.title = title
@@ -279,7 +393,7 @@ enum AgentNotifier {
     }
 
     private static func playSound(for kind: AgentEvent.Kind) {
-        let name = kind == .agentDone ? "Glass" : "Ping"
-        DispatchQueue.main.async { NSSound(named: name)?.play() }
+        // 全局静默模式：不播放提示音，避免打断工作或语音输入
+        _ = kind
     }
 }

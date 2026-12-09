@@ -154,6 +154,8 @@ enum ActionSummary {
         case .mouseScroll(let scroll):  return scrollDisplay(scroll.direction)
         case .macro(let steps):         return "宏（\(steps.count) 步）"
         case .overlay(let name):        return overlayDisplay(name)
+        case .jevNextPending:           return "JEV · 下一待处理会话"
+        case .jevVoiceCommand:          return "JEV · 语音指令"
         }
     }
 

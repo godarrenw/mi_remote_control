@@ -507,7 +507,7 @@ final class WAVSink: PCMSink {
     }
 
     /// 手写 44 字节 WAV 头 + PCM 数据。
-    private static func writeWAV(samples: [Int16], sampleRate: Double, to url: URL) throws {
+    static func writeWAV(samples: [Int16], sampleRate: Double, to url: URL) throws {
         let channels: UInt16 = 1
         let bitsPerSample: UInt16 = 16
         let byteRate = UInt32(sampleRate) * UInt32(channels) * UInt32(bitsPerSample / 8)
@@ -537,6 +537,67 @@ final class WAVSink: PCMSink {
         for s in samples { appendLE(s) }
 
         try data.write(to: url)
+    }
+}
+
+/// 按次归档每段遥控器语音（用于事后复盘录音与决策链路）。
+final class SessionWAVArchiveSink: PCMSink {
+    private let directory: URL
+    private let ioQueue = DispatchQueue(label: "com.miremote.wav-archive", qos: .utility)
+    private let lock = NSLock()
+    private var sampleRate: Double = 16000
+    private var samples: [Int16] = []
+    private(set) var lastSavedURL: URL?
+    nonisolated(unsafe) static var latestSavedPath: String?
+
+    static func defaultDirectory() -> URL {
+        FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
+            .appendingPathComponent("MiRemote", isDirectory: true)
+            .appendingPathComponent("jev_recordings", isDirectory: true)
+    }
+
+    init(directory: URL = SessionWAVArchiveSink.defaultDirectory()) {
+        self.directory = directory
+    }
+
+    func streamStarted(sampleRate: Double) {
+        lock.withLock {
+            self.sampleRate = sampleRate
+            samples.removeAll(keepingCapacity: true)
+        }
+    }
+
+    func write(_ samples: [Int16]) {
+        lock.withLock { self.samples.append(contentsOf: samples) }
+    }
+
+    func streamStopped() {
+        let (snapshot, sr): ([Int16], Double) = lock.withLock {
+            let s = samples
+            samples.removeAll(keepingCapacity: true)
+            return (s, sampleRate)
+        }
+        guard !snapshot.isEmpty else { return }
+        let dir = directory
+        let fmt = DateFormatter()
+        fmt.dateFormat = "yyyyMMdd-HHmmss-SSS"
+        let url = dir.appendingPathComponent("voice-\(fmt.string(from: Date())).wav")
+        lock.withLock {
+            lastSavedURL = url
+            Self.latestSavedPath = url.path
+        }
+        ioQueue.async {
+            do {
+                try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+                try WAVSink.writeWAV(samples: snapshot, sampleRate: sr, to: url)
+            } catch {
+                NSLog("[SessionWAVArchiveSink] 归档录音失败: \(error)")
+            }
+        }
+    }
+
+    func streamAborted() {
+        lock.withLock { samples.removeAll(keepingCapacity: true) }
     }
 }
 

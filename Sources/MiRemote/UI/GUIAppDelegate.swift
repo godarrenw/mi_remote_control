@@ -33,9 +33,8 @@ final class GUIAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, N
     func applicationDidFinishLaunching(_ notification: Notification) {
         Prefs.registerDefaults()
         configureMainMenu()
-        // Dock + 菜单栏双入口：服务运行期间始终保留 Dock 图标，
-        // 关闭设置窗口也不退出；点 Dock 图标由 applicationShouldHandleReopen 重开窗口。
-        NSApp.setActivationPolicy(.regular)
+        // 菜单栏常驻形态：不在 Dock 显示图标，关闭设置窗口即收起至菜单栏。
+        NSApp.setActivationPolicy(.accessory)
 
         var opts = AppServices.Options()
         opts.keys = true
@@ -168,26 +167,9 @@ final class GUIAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, N
     }
 
     func windowShouldClose(_ sender: NSWindow) -> Bool {
-        // 首次关窗说明「关窗 ≠ 退出」（N-10/25/27 心智坑）：一次性面板 + 不再提示
-        let d = UserDefaults.standard
-        if !d.bool(forKey: Prefs.closeNoticeAcknowledged) {
-            let alert = NSAlert()
-            alert.messageText = "MiRemote 常驻 Dock 与菜单栏，继续工作"
-            alert.informativeText = """
-            关闭窗口不会退出：MiRemote 会保留在 Dock 和菜单栏，继续控制遥控器。
-            · 想再打开设置：点 Dock 中的 MiRemote，或点菜单栏遥控器图标。
-            · 想真正退出：菜单栏图标 →「退出 MiRemote」（退出时自动恢复真实键盘）。
-            · 卸载前请务必先退出，否则按键中转可能残留、影响真实键盘。
-            """
-            alert.showsSuppressionButton = true
-            alert.suppressionButton?.title = "不再提示"
-            alert.addButton(withTitle: "知道了")
-            alert.runModal()
-            if alert.suppressionButton?.state == .on {
-                d.set(true, forKey: Prefs.closeNoticeAcknowledged)
-            }
-        }
-        return true
+        sender.orderOut(nil)
+        NSApp.setActivationPolicy(.accessory)
+        return false
     }
 
     func toolbarAllowedItemIdentifiers(_ toolbar: NSToolbar) -> [NSToolbarItem.Identifier] {
@@ -246,6 +228,13 @@ final class GUIAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, N
         // show_ui 事件（第二实例经 events.sock 请求弹设置窗口）：start() 里会重设 onEvent，
         // 延后一拍再包一层，拦截 show_ui、其余事件照旧走通知。
         DispatchQueue.main.async { [weak self] in
+            services.onToast = { [weak self] msg in
+                self?.overlayCenter?.showToast(msg)
+            }
+            services.onJevCommandPanel = {
+                JevCommandPanelController.shared.engine = services.keyMapper?.engine
+                JevCommandPanelController.shared.show()
+            }
             let previous = services.eventListener.onEvent
             services.eventListener.onEvent = { [weak self] event in
                 if event.kind == .showUI {

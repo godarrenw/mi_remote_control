@@ -187,6 +187,12 @@ struct ActionPicker: View {
             }
             Button("聚焦输入框") { onChange(.focusInput) }
                 .help("自动把光标放进前台 App 的输入框")
+            Menu("JEV / Inbox Hub") {
+                Button("下一待处理会话") { onChange(.jevNextPending) }
+                    .help("跳转到下一个等待批准或未审阅的 Agent 会话并标记已审")
+                Button("语音指令 / 消歧") { onChange(.jevVoiceCommand) }
+                    .help("打开 JEV 语音指令或消歧入口")
+            }
             Menu("打开浮层") {
                 ForEach(ActionSummary.overlayNames, id: \.value) { item in
                     Button(item.display) { onChange(.overlay(item.value)) }

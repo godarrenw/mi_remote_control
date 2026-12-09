@@ -279,7 +279,7 @@ enum SelfTest {
                 .layerMomentary(1), .layerToggle(2), .none,
                 .windowCycle(scope: "app"), .windowCycle(scope: "global"),
                 .tabJump(dir: 1, index: nil), .tabJump(dir: -1, index: nil), .tabJump(dir: nil, index: 3),
-                .focusInput, .mouseMode,
+                .focusInput, .mouseMode, .jevNextPending, .jevVoiceCommand,
                 .mouseScroll(MouseScroll(direction: .down, pixelsPerTick: 24, repeatMs: 32)),
                 .macro(steps: [.action(.keyStroke(key: "return", mods: [])),
                                .delay(ms: 100), .text("hello 世界"),
@@ -1159,19 +1159,40 @@ enum SelfTest {
             expect(AgentEvent.parse(line: #"{"event":"reboot"}"#) == nil, "AgentEvent 未知事件丢弃")
         }
 
-        // EV-2. socket 路径生成 + 等待列表状态机（同 session 去重、done 移除）
+        // EV-2. socket/inbox 路径生成 + 统一收件箱状态机（去重、done→unreviewedDone、优先级、markReviewed、inbox.json 落盘）
         do {
             expect(EventListener.socketPath().hasSuffix("/MiRemote/events.sock"),
                    "events.sock 路径生成", EventListener.socketPath())
-            let listener = EventListener()
+            expect(EventListener.inboxPath().hasSuffix("/MiRemote/inbox.json"),
+                   "inbox.json 路径生成", EventListener.inboxPath())
+            let tmpInbox = FileManager.default.temporaryDirectory
+                .appendingPathComponent("miremote-inbox-test-\(ProcessInfo.processInfo.processIdentifier).json").path
+            defer { try? FileManager.default.removeItem(atPath: tmpInbox) }
+            let listener = EventListener(inboxPath: tmpInbox)
             listener.track(AgentEvent(kind: .waitingApproval, source: "cc", session: "a", cwd: "/1", message: "m1"))
             listener.track(AgentEvent(kind: .agentNeedsInput, source: "cc", session: "b", cwd: "/2", message: "m2"))
             listener.track(AgentEvent(kind: .waitingApproval, source: "cc", session: "a", cwd: "/1", message: "m3"))
             expect(listener.pendingApprovals.count == 2
                    && listener.pendingApprovals.first { $0.session == "a" }?.message == "m3",
                    "pendingApprovals 同 session 去重更新")
-            listener.track(AgentEvent(kind: .agentDone, source: "cc", session: "a", cwd: "/1", message: ""))
-            expect(listener.pendingApprovals.map(\.session) == ["b"], "agent_done 移除对应 session")
+            listener.track(AgentEvent(kind: .agentDone, source: "cc", session: "a", cwd: "", message: ""))
+            expect(listener.pendingApprovals.map(\.session) == ["b"], "agent_done 从 pendingApprovals 移除对应 session")
+            expect(listener.inboxItems.first { $0.session == "a" }?.kind == .unreviewedDone
+                   && listener.inboxItems.first { $0.session == "a" }?.cwd == "/1",
+                   "agent_done 转为 unreviewedDone 并继承原 cwd")
+            expect(listener.nextPending()?.session == "b",
+                   "nextPending 优先返回 waitingApproval/agentNeedsInput")
+            expect(listener.markReviewed(session: "b") && listener.nextPending()?.session == "a",
+                   "markReviewed 移除后 nextPending 返回 unreviewedDone")
+            let dec = JSONDecoder()
+            dec.dateDecodingStrategy = .iso8601
+            let persisted = (try? Data(contentsOf: URL(fileURLWithPath: tmpInbox)))
+                .flatMap { try? dec.decode(InboxSnapshot.self, from: $0) }
+            expect(persisted?.next?.session == "a" && persisted?.items.map(\.session) == ["a"],
+                   "inbox.json 持久化快照与 next/items 一致")
+            listener.track(AgentEvent(kind: .markReviewed, source: "cli", session: "a", cwd: "", message: ""))
+            expect(listener.nextPending() == nil && listener.inboxItems.isEmpty,
+                   "mark_reviewed 事件清空对应会话")
         }
 
         // EV-3. Claude hooks 注入合并：幂等 + 保留用户已有条目 + 卸载还原（临时目录实测文件操作）
@@ -1227,9 +1248,35 @@ enum SelfTest {
                    "doubleMs 默认 250（有双击绑定时窗口必须 >0）", "\(cfg.settings.doubleMs)")
         }
 
-        // FX-2. 鼠标模式入口（P4）：默认配置电源长按 = mouse_mode。
-        expect(defaultConfig().profiles["global"]?["power"]?.hold == .mouseMode,
-               "默认配置：电源长按=鼠标模式入口")
+        // FX-2. 电源键升级为 JEV / Inbox Hub（v9），鼠标模式迁入层2。
+        do {
+            let p = defaultConfig().profiles["global"]?["power"]
+            expect(p?.tap == .jevNextPending
+                   && p?.hold == .jevVoiceCommand
+                   && p?.double == .jevVoiceCommand
+                   && p?.layers?["2"] == .mouseMode,
+                   "默认配置：电源键=JEV/Inbox Hub，鼠标模式迁入层2")
+        }
+
+        // v2-10. v8→v9：电源键迁移到 JEV/Inbox Hub + Orca 预设补齐（用户自定义保留）。
+        do {
+            var old = defaultConfig()
+            old.version = 8
+            old.profiles["global"]?["power"] = KeyBinding(tap: .system("display_sleep"),
+                                                          hold: .mouseMode,
+                                                          layers: ["2": .focusInput])
+            old.profiles.removeValue(forKey: "com.stablyai.orca")
+            let cfg = migrateConfigIfNeeded(old)
+            let p = cfg.profiles["global"]?["power"]
+            expect(cfg.version == MappingConfig.currentVersion
+                   && p?.tap == .jevNextPending
+                   && p?.hold == .jevVoiceCommand
+                   && p?.double == .jevVoiceCommand
+                   && p?.layers?["2"] == .mouseMode
+                   && cfg.profiles["com.stablyai.orca"]?["menu"]?.layers?["2"]
+                       == .keyStroke(key: "k", mods: ["left_cmd"]),
+                   "v8→v9 电源键升级为 JEV/Inbox Hub 并补齐 Orca 预设")
+        }
 
         // FX-3. MRU 回切纯逻辑（P6）：压栈去重/截断 + 回切目标挑选。
         do {
@@ -1259,6 +1306,12 @@ enum SelfTest {
         // FX-5. vibe 对齐抽查：ChatGPT 桌面预设入库、飞书静音键改官方值、
         // 零同按原则下预设不占 TV hold（长按让位全局 App 轮盘）、不含 OK 手势。
         do {
+            expect(Presets.workPresets.contains { $0.id == "ai_orca" }
+                   && Presets.orca.bundleID == "com.stablyai.orca"
+                   && Presets.orca.bindings["ok"]?.hold == .keyStroke(key: "c", mods: ["left_ctrl"])
+                   && Presets.orca.bindings["ok"]?.layers?["2"] == .keyStroke(key: "a", mods: ["left_cmd", "left_option"])
+                   && Presets.orca.bindings["up"]?.layers?["2"] == .keyStroke(key: "f7", mods: ["left_shift"]),
+                   "Orca 预设（层0 + 层1/2 快捷键）")
             expect(Presets.workPresets.contains { $0.id == "ai_chatgpt_desktop" }
                    && Presets.chatGPT.bundleID == "com.openai.chat"
                    && Presets.chatGPT.bindings["menu"]?.layers?["2"] == .keyStroke(key: "k", mods: ["left_cmd"]),

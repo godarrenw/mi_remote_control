@@ -684,6 +684,20 @@ final class OverlayCenter {
         }
     }
 
+    /// 短暂提示条：用于 JEV / Inbox 状态反馈（如「Inbox 已清空」），到点自动收起。
+    /// 浮层或功能层激活时不打扰当前提示条。
+    func showToast(_ text: String, key: RemoteKey? = .power, durationMs: Int = 1800) {
+        guard active == nil, model?.activeLayer == 0 else { return }
+        profileHintToken &+= 1
+        let token = profileHintToken
+        let keys = key.map { [$0] } ?? []
+        showHintBar([HintBarCatalog.Hint(keys: keys, text: text)])
+        DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(durationMs)) { [weak self] in
+            guard let self, self.profileHintToken == token, self.active == nil else { return }
+            self.hideHintBar()
+        }
+    }
+
     // MARK: App 控制模式 HUD（层 2；非捕获，仅提示）
 
     /// 层变化钩子（GUIAppDelegate 接线）。进层 2 → 弹角落 HUD 列出当前 App 模式键位；

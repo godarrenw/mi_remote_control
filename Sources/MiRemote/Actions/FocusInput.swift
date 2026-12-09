@@ -64,6 +64,12 @@ enum FocusInput {
         }
 
         guard let field = findTextInput(in: root) else {
+            // Orca TUI 终端标签页没有 AXTextArea，点击主内容区中下位置即可把焦点切回终端输入行
+            if app.bundleIdentifier == "com.stablyai.orca", let wf = frame(of: root), wf.width > 300, wf.height > 200 {
+                let pt = CGPoint(x: wf.minX + wf.width * 0.56, y: wf.maxY - 160)
+                click(at: pt)
+                return
+            }
             log("聚焦编辑区失败：前台 App 未暴露可见文本输入元素")
             return
         }
@@ -112,7 +118,8 @@ enum FocusInput {
                                           focused: boolAttribute(el, kAXFocusedAttribute as CFString) == true,
                                           editable: boolAttribute(el, "AXEditable" as CFString) == true)
                 )
-                if best == nil || candidate.score > best!.score { best = candidate }
+                // 负分候选（如搜索框 / AXSearchField）绝不抢焦，避免没有对话编辑区时误点侧栏搜索框
+                if candidate.score > 0, best == nil || candidate.score > best!.score { best = candidate }
             }
             guard depth < maxDepth else { continue }
             var kidsRef: CFTypeRef?
