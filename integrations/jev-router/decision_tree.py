@@ -534,26 +534,30 @@ def _gather_all_orca_candidates(
     state: dict[str, Any],
     cards: dict[str, dict[str, Any]],
     query: str,
-    limit: int = 20,
+    limit: int = 30,
 ) -> list[dict[str, Any]]:
-    """Gather a unified keyword-ranked candidate pool across all Orca entities for Probe 2."""
+    """Gather the zero-pruning Active Working Set (all open tabs, bots, recent worktrees)."""
     pool: list[dict[str, Any]] = []
     seen: set[str] = set()
-    for intent_name in ("jump_worktree", "open_bot_chat", "send_to_agent", "create_worktree_or_agent"):
-        for c in prune_candidates(intent_name, state, cards, query=query, limit=10):
+    # 全量纳入打开中的 UI 标签页、Bot 主对话与活跃工作区，避免关键词预剪枝丢召回
+    for intent_name in ("jump_worktree", "open_bot_chat", "send_to_agent"):
+        for c in prune_candidates(intent_name, state, cards, query=query, limit=25):
             if c["id"] not in seen:
                 seen.add(c["id"])
                 c["_kw"] = _keyword_score(query, [c["label"], *c.get("aliases", []), c.get("summary", ""), c.get("description", "")])
+                c["_open_boost"] = 1 if (c["kind"] == "terminal" and (c.get("meta") or {}).get("inLayout")) else 0
                 pool.append(c)
-    pool.sort(key=lambda c: (c.get("_kw", 0), c.get("lastActivityAt", 0)), reverse=True)
+    pool.sort(key=lambda c: (c.get("_kw", 0), c.get("_open_boost", 0), c.get("lastActivityAt", 0)), reverse=True)
     for c in pool:
         c.pop("_kw", None)
+        c.pop("_open_boost", None)
     return pool[:limit]
 
 
 def _probe_domain_complexity(
     query: str,
     *,
+    glossary: list[str] | None = None,
     jev_caller: JevCaller | None = None,
     ds_caller: DeepSeekCaller | None = None,
     model_chain: list[str] | None = None,
@@ -562,7 +566,7 @@ def _probe_domain_complexity(
     questions = {
         "domain": {
             "type": "choice",
-            "instructions": "判断用户指令属于哪一类域。",
+            "instructions": "判断用户指令属于哪一类域（注意：若指令涉及活跃工作区/标签页/Bot词表中的谐音或名称，属于 orca_action）。",
             "criteria": DOMAINS,
         },
         "orca_intent": {
@@ -571,8 +575,11 @@ def _probe_domain_complexity(
             "criteria": ORCA_INTENTS,
         },
     }
+    probe_state: dict[str, Any] = {"user_query": query}
+    if glossary:
+        probe_state["active_entities"] = glossary[:30]
     answers, backend = _ask_decisions(
-        {"user_query": query},
+        probe_state,
         questions,
         jev_caller=jev_caller,
         ds_caller=ds_caller,
@@ -614,6 +621,8 @@ def _probe_orca_target(
     candidates: list[dict[str, Any]],
     *,
     intent_hint: str = "jump_worktree",
+    glossary: list[str] | None = None,
+    few_shot_examples: list[dict[str, str]] | None = None,
     jev_caller: JevCaller | None = None,
     ds_caller: DeepSeekCaller | None = None,
     model_chain: list[str] | None = None,
@@ -626,7 +635,7 @@ def _probe_orca_target(
     questions = {
         "target": {
             "type": "choice",
-            "instructions": f"用户指令为「{query}」（参考意图：{intent_hint}）。请从候选中选出最匹配的目标 ID；若具体的 terminal 标签页标题/终端内容直接对应当前任务（如 VPS/节点/VPN/特定调试），优先选具体的 terminal 而非宽泛的父 worktree。",
+            "instructions": f"用户指令为「{query}」（参考意图：{intent_hint}）。请结合活跃词表与历史纠偏样本（允许语音识别同音错字，如 jstime→Gestamp、Mirror Mode→Miremote、OKR→Orca），选出最匹配的目标 ID；若具体的 terminal 标签页标题/终端内容直接对应当前任务（如 VPS/节点/VPN/特定调试），优先选具体的 terminal 而非宽泛的父 worktree。",
             "criteria": criteria,
         },
         "confidence": {
@@ -635,7 +644,7 @@ def _probe_orca_target(
             "criteria": CONFIDENCE_LEVELS,
         },
     }
-    l3_state = {
+    l3_state: dict[str, Any] = {
         "query": query,
         "intent": intent_hint,
         "candidates": [
@@ -650,6 +659,10 @@ def _probe_orca_target(
             for c in candidates
         ],
     }
+    if glossary:
+        l3_state["active_glossary"] = glossary[:30]
+    if few_shot_examples:
+        l3_state["past_corrections"] = few_shot_examples[:5]
     answers, backend = _ask_decisions(
         l3_state,
         questions,
@@ -724,18 +737,16 @@ def _probe_desktop_plan(
     ds_caller: DeepSeekCaller | None = None,
     model_chain: list[str] | None = None,
 ) -> dict[str, Any]:
-    """Probe 3: Generate a structured multi-step macOS desktop action plan."""
+    """Probe 3: Extract a typed skill slot or generate a safe multi-step macOS desktop plan."""
     prompt = (
-        "你是 macOS 桌面自动化规划器。根据用户指令生成安全、可执行的单步或多步命令列表。\n"
-        "每步 command 只允许以下安全格式之一：\n"
-        "1. open -a \"<AppName>\"（打开或切换应用并立即置于前台聚焦，如打开微信: open -a \"WeChat\"，打开飞书: open -a \"Lark\"，打开浏览器默认一律用 Google Chrome: open -a \"Google Chrome\"）\n"
-        "2. orca computer <subcommand> [options]（如 list-apps, list-windows, get-app-state, click, type-text, press-key, hotkey；注意：不要单独用 launch-app，因为它不会把应用切到前台）\n"
-        "3. osascript -e '<AppleScript>'（如 'tell application \"Google Chrome\" to activate'，严禁 do shell script）\n"
-        "4. shortcuts run \"<ShortcutName>\"\n"
-        "5. 只读系统命令（sw_vers, uname, date, uptime, pmset -g, defaults read ...）\n"
-        "严禁使用 cliclick、管道、分号、&&、rm、sudo、curl、wget 或 do shell script。\n"
-        "若无法用桌面命令完成，设 feasible=false。\n"
-        "只输出合法 JSON：{\"feasible\": true, \"steps\": [{\"command\": \"...\", \"description\": \"...\"}]}\n\n"
+        "你是 macOS 桌面自动化规划器。优先提取结构化高频技能槽位（skill + target），仅在无对应技能时再生成 steps。\n"
+        "可用技能槽位：\n"
+        "- skill=\"lark_chat\", target=\"<联系人或群名>\"（如打开飞书找某人/某群聊天）\n"
+        "- skill=\"wechat_chat\", target=\"<联系人/公众号/文件传输助手>\"\n"
+        "- skill=\"browser_search\", target=\"<搜索关键词>\"\n"
+        "- skill=\"open_app\", target=\"<应用名>\"\n"
+        "若无对应技能，则生成 steps（只允许 open -a / orca computer / osascript / shortcuts run / 只读命令，严禁 cliclick/管道/分号/&&/rm/sudo/curl）。\n"
+        "只输出合法 JSON：{\"feasible\": true, \"skill\": \"...\", \"target\": \"...\"} 或 {\"feasible\": true, \"steps\": [{\"command\": \"...\", \"description\": \"...\"}]}\n\n"
         f"用户指令: {query}"
     )
     raw, backend = _call_llm_json(
@@ -744,6 +755,12 @@ def _probe_desktop_plan(
         model_chain=model_chain,
     )
     parsed = json.loads(strip_json_fences(raw))
+    skill_name = str(parsed.get("skill") or "").strip()
+    skill_target = str(parsed.get("target") or "").strip()
+    if skill_name and skill_target:
+        slot_steps = build_skill_steps(skill_name, skill_target)
+        if slot_steps:
+            return {"feasible": True, "steps": slot_steps, "backend": f"{backend}:slot:{skill_name}"}
     steps = parsed.get("steps") or []
     if not isinstance(steps, list):
         steps = []
@@ -826,7 +843,8 @@ def _make_pika_escalation(query: str, reason: str, backend: str, intent_conf: fl
     }
 
 
-from skill_templates import match_fast_skill
+from feedback_memory import build_active_glossary, retrieve_few_shot_examples
+from skill_templates import build_skill_steps, match_fast_skill
 
 def tier1_fast_path(
     query: str,
@@ -1163,7 +1181,10 @@ def route_query(
         if fast is not None:
             return fast
 
-    unified_candidates = _gather_all_orca_candidates(state, cards, query, limit=candidate_limit)
+    unified_candidates = _gather_all_orca_candidates(state, cards, query, limit=max(candidate_limit, 25))
+    glossary = build_active_glossary(state, cards)
+    valid_ids = {c["id"] for c in unified_candidates}
+    few_shots = retrieve_few_shot_examples(query, valid_ids=valid_ids, limit=5)
 
     # Parallel Fan-Out with Early-Exit: fire Probe 1, 2, 3 concurrently,
     # then only wait on the probe actually needed by Probe 1's domain.
@@ -1176,6 +1197,7 @@ def route_query(
     f1 = pool.submit(
         _probe_domain_complexity,
         query,
+        glossary=glossary,
         jev_caller=jev_caller,
         ds_caller=ds_caller,
         model_chain=model_chain,
@@ -1185,6 +1207,8 @@ def route_query(
         query,
         unified_candidates,
         intent_hint="jump_worktree",
+        glossary=glossary,
+        few_shot_examples=few_shots,
         jev_caller=jev_caller,
         ds_caller=ds_caller,
         model_chain=model_chain,
@@ -1285,6 +1309,8 @@ def route_query(
                 query,
                 pruned,
                 intent_hint=orca_intent,
+                glossary=glossary,
+                few_shot_examples=retrieve_few_shot_examples(query, valid_ids=pruned_ids, limit=5),
                 jev_caller=jev_caller,
                 ds_caller=ds_caller,
                 model_chain=model_chain,

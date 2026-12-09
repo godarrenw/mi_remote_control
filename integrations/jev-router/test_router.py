@@ -839,6 +839,62 @@ class TestTraceRegressions(unittest.TestCase):
         self.assertEqual(res["tier"], 1)
         self.assertEqual(res["target_id"], "chat-gs-home")
 
+    def test_feedback_memory_mines_disambiguation_clicks(self):
+        from feedback_memory import build_active_glossary, mine_correction_examples, retrieve_few_shot_examples
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tp = Path(tmp) / "traces.jsonl"
+            rows = [
+                {
+                    "ts": 1000,
+                    "query": "切换给切换到你的 jstime agent。",
+                    "decision": {"action": "disambiguate", "tier": 3},
+                    "execution": {"ok": True},
+                },
+                {
+                    "ts": 6000,
+                    "query": "切换到 Gestamp Agent · Home",
+                    "decision": {
+                        "action": "execute",
+                        "tier": 1,
+                        "backend": "direct_candidate",
+                        "target_id": "chat-gs-home",
+                        "target": {"id": "chat-gs-home", "kind": "bot_chat", "label": "Gestamp Agent · Home"},
+                    },
+                    "execution": {"ok": True},
+                },
+            ]
+            tp.write_text("\n".join(json.dumps(r, ensure_ascii=False) for r in rows), encoding="utf-8")
+            mined = mine_correction_examples(tp)
+            self.assertEqual(len(mined), 1)
+            self.assertEqual(mined[0]["target_id"], "chat-gs-home")
+
+            hits = retrieve_few_shot_examples("切到 jstime 的聊天", traces_path=tp)
+            self.assertEqual(len(hits), 1)
+            self.assertEqual(hits[0]["target_label"], "Gestamp Agent · Home")
+
+        glossary = build_active_glossary(
+            {
+                "terminals": [{"title": "xTom Tokyo Softbank VPS Evaluation", "inLayout": True, "orphaned": False}],
+                "worktrees": [{"id": "w1", "displayName": "code", "projectName": "code", "isArchived": False}],
+                "bots": [{"id": "b1", "name": "Gestamp Agent"}],
+            },
+            {},
+        )
+        self.assertIn("xTom Tokyo Softbank VPS Evaluation", glossary)
+        self.assertIn("Gestamp Agent", glossary)
+
+    def test_probe_desktop_slot_compiles_deterministically(self):
+        from decision_tree import _probe_desktop_plan
+
+        res = _probe_desktop_plan(
+            "帮我在飞书里找一下张靖宇",
+            ds_caller=lambda m, j: json.dumps({"feasible": True, "skill": "lark_chat", "target": "张靖宇"}),
+        )
+        self.assertTrue(res["feasible"])
+        self.assertEqual(res["steps"][0]["command"], 'open -a "Lark"')
+        self.assertIn("张靖宇", res["steps"][2]["command"])
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

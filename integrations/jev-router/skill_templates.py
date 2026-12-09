@@ -90,6 +90,35 @@ def _strip_polite_prefix(text: str) -> str:
     return s.strip()
 
 
+def build_skill_steps(skill: str, target: str) -> list[dict[str, str]] | None:
+    """Compile a typed semantic desktop slot into deterministic, safe commands."""
+    t = (target or "").strip()
+    if not t:
+        return None
+    qt = shlex.quote(t)
+    if skill == "lark_chat":
+        return [
+            _step('open -a "Lark"', "打开并聚焦飞书"),
+            _step('orca computer hotkey --app Lark --keys Cmd+k', "聚焦飞书搜索框"),
+            _step(f'orca computer type-text --app Lark --text {qt}', f"搜索 {t}"),
+            _step('orca computer press-key --app Lark --key Return', f"进入与 {t} 的聊天"),
+        ]
+    if skill == "wechat_chat":
+        return [
+            _step('open -a "WeChat"', "打开并聚焦微信"),
+            _step('orca computer hotkey --app WeChat --keys Cmd+f', "聚焦微信搜索框"),
+            _step(f'orca computer type-text --app WeChat --text {qt}', f"搜索 {t}"),
+            _step('orca computer press-key --app WeChat --key Return', f"打开 {t}"),
+        ]
+    if skill == "browser_search":
+        url = f"https://www.google.com/search?q={quote_plus(t)}"
+        return [_step(f'open -a "{DEFAULT_BROWSER}" {shlex.quote(url)}', f"用谷歌浏览器搜索: {t}")]
+    if skill == "open_app":
+        app_name = APP_ALIASES.get(t.lower(), t)
+        return [_step(f'open -a {shlex.quote(app_name)}', f"打开并聚焦 {app_name}")]
+    return None
+
+
 def match_fast_skill(query: str) -> dict[str, Any] | None:
     """Match high-frequency desktop/browser/window/volume templates in <1ms."""
     raw_q = (query or "").strip()
