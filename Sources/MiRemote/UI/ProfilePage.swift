@@ -23,14 +23,21 @@ struct ProfilePage: View {
 
                 SettingsGroup(title: "全局") {
                     Button {
-                        detailProfile = ProfileDetailSelection(id: "global")
+                        model.currentProfile = "global"
+                        selection = .mapping
                     } label: {
                         SettingsRow(icon: "globe", title: "全局默认（Global）",
                                     subtitle: "适用于所有未单独配置的 App") {
+                            Text("编辑映射").font(.caption).foregroundStyle(.secondary)
                             Image(systemName: "chevron.right").foregroundStyle(.secondary).font(.caption)
                         }
+                        .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
+                    .help("编辑全局默认按键映射")
+                    .contextMenu {
+                        Button("查看全部绑定") { detailProfile = ProfileDetailSelection(id: "global") }
+                    }
                 }
 
                 SettingsGroup(title: "按 App 覆盖") {
