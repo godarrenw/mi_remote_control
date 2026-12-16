@@ -15,6 +15,9 @@ final class StatusItemController: NSObject, NSPopoverDelegate {
 
     private var statusItem: NSStatusItem?
     private var popover: NSPopover?
+    private var localClickMonitor: Any?
+    private var globalClickMonitor: Any?
+    private var deactivateObserver: NSObjectProtocol?
     private let model: AppModel
     private var cancellables: Set<AnyCancellable> = []
 
@@ -43,6 +46,7 @@ final class StatusItemController: NSObject, NSPopoverDelegate {
 
     private func refresh() {
         if !model.showStatusItem {
+            closePanel()
             if let item = statusItem {
                 NSStatusBar.system.removeStatusItem(item)
                 statusItem = nil
@@ -124,7 +128,7 @@ final class StatusItemController: NSObject, NSPopoverDelegate {
 
     func togglePanel() {
         if let popover, popover.isShown {
-            popover.performClose(nil)
+            closePanel()
             return
         }
         guard let button = statusItem?.button else { return }
@@ -138,11 +142,11 @@ final class StatusItemController: NSObject, NSPopoverDelegate {
         let hosting = NSHostingController(
             rootView: StatusPanelView(
                 onOpenWindow: { [weak self] in
-                    self?.popover?.performClose(nil)
+                    self?.closePanel()
                     self?.onOpenWindow?()
                 },
                 onHealthCheck: { [weak self] in
-                    self?.popover?.performClose(nil)
+                    self?.closePanel()
                     self?.onOpenWindow?()
                     NotificationCenter.default.post(name: .miremoteShowHealthCheck, object: nil)
                 },
@@ -150,12 +154,59 @@ final class StatusItemController: NSObject, NSPopoverDelegate {
                 .environmentObject(model))
         hosting.view.appearance = appearance
         p.contentViewController = hosting
+        // 以包含内边距的完整尺寸展示，避免原生控件的最小宽度把内容挤出弹窗。
+        let panelSize = hosting.view.fittingSize
+        hosting.preferredContentSize = panelSize
+        p.contentSize = panelSize
         popover = p
         p.show(relativeTo: button.bounds, of: button, preferredEdge: .minY)
+        if p.isShown { startDismissMonitoring() }
     }
 
     nonisolated func popoverDidClose(_ notification: Notification) {
-        Task { @MainActor in self.popover = nil }
+        MainActor.assumeIsolated {
+            guard let closed = notification.object as? NSPopover, popover === closed else { return }
+            stopDismissMonitoring()
+            popover = nil
+        }
+    }
+
+    private func closePanel() {
+        stopDismissMonitoring()
+        popover?.performClose(nil)
+    }
+
+    private func startDismissMonitoring() {
+        stopDismissMonitoring()
+        let clicks: NSEvent.EventTypeMask = [.leftMouseDown, .rightMouseDown, .otherMouseDown]
+        // 全局监听处理其他 App/桌面；本地监听处理自己的设置窗口，原点击照常传递。
+        globalClickMonitor = NSEvent.addGlobalMonitorForEvents(matching: clicks) { [weak self] _ in
+            MainActor.assumeIsolated { self?.closePanel() }
+        }
+        localClickMonitor = NSEvent.addLocalMonitorForEvents(matching: clicks) { [weak self] event in
+            MainActor.assumeIsolated {
+                guard let self, let panelWindow = self.popover?.contentViewController?.view.window else { return }
+                // 弹窗内部可正常操作；图标点击交给原有 toggle，避免先关后又打开。
+                if event.window !== panelWindow && event.window !== self.statusItem?.button?.window {
+                    self.closePanel()
+                }
+            }
+            return event
+        }
+        deactivateObserver = NotificationCenter.default.addObserver(
+            forName: NSApplication.didResignActiveNotification, object: NSApp, queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated { self?.closePanel() }
+        }
+    }
+
+    private func stopDismissMonitoring() {
+        if let localClickMonitor { NSEvent.removeMonitor(localClickMonitor) }
+        if let globalClickMonitor { NSEvent.removeMonitor(globalClickMonitor) }
+        if let deactivateObserver { NotificationCenter.default.removeObserver(deactivateObserver) }
+        localClickMonitor = nil
+        globalClickMonitor = nil
+        deactivateObserver = nil
     }
 
     /// 传统 NSMenu 兜底（statusItem.menu 常态必须为 nil，否则会吞掉左键面板）。
@@ -208,7 +259,9 @@ struct StatusPanelView: View {
                     Text("暂停遥控").font(.body)
                     Text("按键与手势暂不生效，真实键盘不受影响")
                         .font(.caption).foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
                 }
+                .frame(maxWidth: .infinity, alignment: .leading)
             }
             .toggleStyle(.switch)
             .controlSize(.small)
@@ -222,6 +275,7 @@ struct StatusPanelView: View {
                 }
                 .pickerStyle(.segmented)
                 .labelsHidden()
+                .frame(maxWidth: .infinity)
             }
             Divider()
             HStack(spacing: Spacing.intra) {
@@ -235,8 +289,9 @@ struct StatusPanelView: View {
             }
             .controlSize(.small)
         }
+        // 先约束内容区，再添加完整留白；宽度不会从两侧内边距里扣除。
+        .frame(width: 320, alignment: .leading)
         .padding(Spacing.rowH)
-        .frame(width: 300)
         // 不透明系统底色：外观明确分离浅/深（vibrant 材质会采样身后桌面，浅色下可能显脏）
         .background(Color(nsColor: .windowBackgroundColor))
         .onAppear { model.syncRemoteSuspended() }
@@ -256,9 +311,15 @@ struct StatusPanelView: View {
             .frame(width: 32, height: 32)
             VStack(alignment: .leading, spacing: 1) {
                 Text(model.deviceName ?? "MI RC 2 Pro").font(.body.weight(.semibold))
+                    .lineLimit(1)
+                    .truncationMode(.tail)
                 Text(statusLine).font(.caption).foregroundStyle(.secondary)
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+                    .help(statusLine)
             }
-            Spacer()
+            .frame(maxWidth: .infinity, alignment: .leading)
+            Spacer(minLength: Spacing.intra)
             if let pct = model.batteryPercent {
                 BatteryRingView(percent: pct)
             }
